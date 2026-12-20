@@ -81,9 +81,12 @@ Call it outside the hot path, and again whenever the picture size or a format
 changes. It allocates the working resources and builds the pipelines, so call
 it before the frames that need it, never in the middle of one.
 
-- **Size.** Any picture from 64 x 64 to 16384 x 16384 runs as it is. The cost
-  grows with the picture (README), so generate at the size you show, not at
-  the game's internal resolution when that is larger.
+- **Size.** Frame generation accepts 64–16,384 pixels per axis. `Resize`
+  returns `kUnsupported` if an image exceeds `maxImageDimension2D` or a
+  working buffer exceeds `maxStorageBufferRange`. For example, the
+  intermediate picture alone needs four bytes per pixel. Successful
+  allocation also depends on available memory. Generate at the size you
+  intend to display.
 - **Input format.** Any format your device can sample with linear filtering.
   If your real frames sit inside a larger image (padding, letterbox), pass an
   `active_rect`. Off-origin or larger-than-picture inputs need

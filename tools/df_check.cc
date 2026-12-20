@@ -42,11 +42,15 @@ VKAPI_ATTR void VKAPI_CALL Fill(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, V
   vkCmdFillBuffer(c, b, o, s, v);
 }
 bool grid = false;
+// Reduce reported limits one at a time. No oversize work is submitted.
+enum class Limit { None, Image, Storage } limit = Limit::None;
 uint32_t indirect = 0;
 VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice gpu, VkPhysicalDeviceProperties* props) {
   vkGetPhysicalDeviceProperties(gpu, props);
   // 641x361 has 943 cleanup tiles and at most 450 quad patch groups.
   if (grid) props->limits.maxComputeWorkGroupCount[0] = 800;
+  if (limit == Limit::Image) props->limits.maxImageDimension2D = 640;
+  if (limit == Limit::Storage) props->limits.maxStorageBufferRange = 640 * 361 * 4;
 }
 VKAPI_ATTR void VKAPI_CALL Indirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
   ++indirect;
@@ -136,6 +140,20 @@ int main(int argc, char** argv) {
   auto resize = [&](uint32_t width, uint32_t height) {
     return dense ? dense->Resize(width, height, format) : fg->Resize(width, height, format, format);
   };
+  const uint64_t start = bytes;
+  for (auto test : {Limit::Image, Limit::Storage}) {
+    limit = test;
+    REQUIRE(resize(w, h) == zerofg::Status::kUnsupported);
+    REQUIRE(bytes == start);
+  }
+  limit = Limit::None;
+  if (dense) {
+    for (auto level : {0u, 20u}) {
+      auto bad = zerofg::CreateDenseFlowSource(info, level, nullptr);
+      REQUIRE(bad && bad->Resize(w, h, format) == zerofg::Status::kInvalidArgument);
+      REQUIRE(bytes == start);
+    }
+  }
   if (!std::strcmp(argv[1], "--alloc")) {
     for (uint32_t height : {720u, 1080u, 2160u}) {
       const uint32_t width = 16 * height / 9;

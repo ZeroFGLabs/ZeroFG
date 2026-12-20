@@ -292,8 +292,14 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
                 (capabilities_.subgroup_supported_operations & shuffle) == shuffle &&
                 (capabilities_.subgroup_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
     PlanLevels();
+    // Level zero is a stand-in. Explicit DenseFlowSource levels have to
+    // refer to a solved level in this particular pyramid.
+    if (finest_ == 0 || finest_ >= levels_.size()) return Status::kInvalidArgument;
     VkPhysicalDeviceProperties props{};
     dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
+    const uint32_t max_size = props.limits.maxImageDimension2D;
+    if (width_ > max_size || height_ > max_size || PictureW() > max_size || PictureH() > max_size)
+      return Status::kUnsupported;
     const uint32_t max_x = props.limits.maxComputeWorkGroupCount[0];
     // A quad workgroup handles eight patches in a flat dispatch. The
     // subgroup and workgroup variants use X and Y separately.
@@ -302,7 +308,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // before recording an indirect command whose count comes from the GPU.
     grid_cleanup_ = Groups(PictureW(), 16) * Groups(PictureH(), 16) > max_x;
 
-    Status status = CreateWorkingResources();
+    Status status = CreateWorkingResources(props.limits.maxStorageBufferRange);
     if (status == Status::kSuccess) status = CreatePasses();
     if (status != Status::kSuccess) {
       DestroyWorking();
@@ -527,7 +533,33 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   // ---- resources ---------------------------------------------------------------------------------------------------------------------------
-  Status CreateWorkingResources() {
+  Status CreateWorkingResources(VkDeviceSize max_range) {
+    // Each buffer is bound in full (VK_WHOLE_SIZE). Plan the allocation
+    // and check the descriptor ranges before creating even the pyramid.
+    struct BufferPlan {
+      OwnedBuffer* buffer;
+      VkDeviceSize size;
+      VkBufferUsageFlags extra = 0;
+    };
+    const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
+    const VkDeviceSize blocks = VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4);
+    const BufferPlan buffers[] = {
+        {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
+        {&patch_flow_, VkDeviceSize(max_patches_) * 16},
+        {&middle_, pixels * 4},
+        {&dummy_, 256},
+        {&clean_, kHeaderBytes + 2 * TileFlagBytes(), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT},
+        {&halo_, (ProductOpts() & 512) != 0 ? blocks * 3 * 4 : 4},
+#ifdef ZFG_DF_ALT_PASS
+        {&alt_, VkDeviceSize(levels_[finest_].w) * levels_[finest_].h * 4 * 4},
+#endif
+        {&hud_runs_, PerPixelHud() ? pixels * 4 : 0},
+        {&rule_cells_, HudRule() ? (VkDeviceSize(RuleCellsW()) * RuleCellsH() * 3 + 8) * 4 : 4},
+    };
+    for (const auto& plan : buffers) {
+      if (plan.size > max_range) return Status::kUnsupported;
+    }
+
     const VkImageUsageFlags work = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     for (size_t l = 0; l < levels_.size(); ++l) {
       // Level 0 is a 1 x 1 stand-in: level 1's pass binds it as its finer level but reads the Reals.
@@ -548,34 +580,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (status != Status::kSuccess) return status;
 
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
-    const std::array<std::pair<OwnedBuffer*, VkDeviceSize>, 4> buffers = {{
-        {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
-        {&patch_flow_, VkDeviceSize(max_patches_) * 16},
-        {&middle_, pixels * 4},
-        {&dummy_, 256},  // the bindings the Eco form never reads (the laboratory's buffer forms)
-    }};
-    for (const auto& [buffer, size] : buffers) {
-      status = buffer->Create(vulkan_, dispatch_, size, storage);
+    for (const auto& plan : buffers) {
+      if (plan.size == 0) continue;  // Optional per-pixel HUD hold.
+      status = plan.buffer->Create(vulkan_, dispatch_, plan.size, storage | plan.extra);
       if (status != Status::kSuccess) return status;
     }
-    status = clean_.Create(vulkan_, dispatch_, kHeaderBytes + 2 * TileFlagBytes(), storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-    if (status != Status::kSuccess) return status;
-    // 1.2.1: the halo disguise's decision per 4 x 4 block (v, applies), from df_halo to the cleanup.
-    status = halo_.Create(vulkan_, dispatch_, (ProductOpts() & 512) != 0 ? VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4) * 3 * 4 : 4, storage);
-    if (status != Status::kSuccess) return status;
-#ifdef ZFG_DF_ALT_PASS
-    status = alt_.Create(vulkan_, dispatch_, VkDeviceSize(levels_[finest_].w) * levels_[finest_].h * 4 * 4, storage);
-    if (status != Status::kSuccess) return status;
-#endif
-    // Only the optional per-pixel hold (df_final, product bit 64) reads acc[].
-    if (PerPixelHud()) {
-      status = hud_runs_.Create(vulkan_, dispatch_, pixels * 4, storage);
-      if (status != Status::kSuccess) return status;
-    }
-    // RZ+ HUD rule: per 4 x 4 cell its run of agreeing pairs and its weight (df_hudrule.comp), zeroed with the hold's runs.
-    status = rule_cells_.Create(vulkan_, dispatch_, HudRule() ? (VkDeviceSize(RuleCellsW()) * RuleCellsH() * 3 + 8) * 4 : 4, storage);
-    if (status != Status::kSuccess) return status;
     hud_runs_zeroed_ = rule_cells_zeroed_ = false;
     rule_pair_ = 0;
 
