@@ -258,15 +258,17 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         capabilities_.effective_api_version < VK_API_VERSION_1_3 || !capabilities_.synchronization2_enabled) {
       return Status::kUnsupported;
     }
-    const VkFormatFeatureFlags work = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    if (!HasOptimalFeatures(input_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
+    const auto input_caps = FormatProperties(input_format);
+    const VkFormatFeatureFlags work = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | kSample;
+    if ((input_caps.optimalTilingFeatures & kSample) != kSample ||
         !HasOptimalFeatures(VK_FORMAT_R16_SFLOAT, work) || !HasOptimalFeatures(VK_FORMAT_R16G16B16A16_SFLOAT, work) ||
         !HasOptimalFeatures(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
       return Status::kUnsupported;
     }
     const bool direct = output_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    if (!direct && (!IsColorBlitTarget(output_format) || !HasOptimalFeatures(output_format, VK_FORMAT_FEATURE_BLIT_DST_BIT))) {
+    if (!IsColorBlitTarget(output_format)) return Status::kUnsupported;
+    const auto output_caps = FormatProperties(output_format);
+    if (!direct && !(output_caps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
       return Status::kUnsupported;
     }
 
@@ -275,11 +277,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     height_ = height;
     input_format_ = input_format;
     output_format_ = output_format;
+    input_caps_ = input_caps;
+    output_caps_ = output_caps;
     direct_output_ = direct;
 #ifdef ZFG_DF_DIRECT_RGBA8
     // Resize still requires the blit route. Different pictures can have different usage flags.
-    if (output_format == VK_FORMAT_R8G8B8A8_UNORM && HasOptimalFeatures(output_format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
-      direct_output_ = true;
+    if (output_format == VK_FORMAT_R8G8B8A8_UNORM) direct_output_ = true;
 #endif
     const uint32_t needed = VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     use_subgroup_ = backend_ != Backend::kCompat && capabilities_.subgroup_size >= 64 &&
@@ -362,6 +365,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         rect.y > previous.height || rect.width > previous.width - rect.x || rect.height > previous.height - rect.y) {
       return Status::kInvalidArgument;
     }
+    if (!CanSample(previous) || !CanSample(current) ||
+        (picture_a && !CanSample(*picture_a)) || (picture_b && !CanSample(*picture_b))) {
+      return Status::kUnsupported;
+    }
     // A physical image larger than the picture, or a picture that does not start at (0, 0), is cropped into a tight copy first (the
     // texture reads clamp to the image, not to the rectangle).
     const bool crop = rect.x != 0 || rect.y != 0 || previous.width != width_ || previous.height != height_;
@@ -370,9 +377,17 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Status status = EnsureCropImages();
       if (status != Status::kSuccess) return status;
     }
-    const bool write_direct = output_or_null && direct_output_ && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
-    if (output_or_null && !write_direct && (output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
-      return Status::kInvalidArgument;
+    bool write_direct = false;
+    if (output_or_null) {
+      const auto flags = Features(output_caps_, output_or_null->tiling);
+      const bool storage = direct_output_ && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+      write_direct = storage && (flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+      if (!write_direct) {
+        if (!(output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+          return storage ? Status::kUnsupported : Status::kInvalidArgument;
+        // Even a direct-capable format can arrive without storage usage.
+        if (!(flags & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return Status::kUnsupported;
+      }
     }
 
     phase_ = phase;
@@ -489,10 +504,26 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   // ---- capabilities ------------------------------------------------------------------------------------------------------------------------
-  bool HasOptimalFeatures(VkFormat format, VkFormatFeatureFlags features) const {
+  static constexpr VkFormatFeatureFlags kSample =
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+  VkFormatProperties FormatProperties(VkFormat format) const {
     VkFormatProperties properties{};
-    dispatch_.get_physical_device_format_properties(vulkan_.physical_device, format, &properties);
-    return (properties.optimalTilingFeatures & features) == features;
+    if (format != VK_FORMAT_UNDEFINED)
+      dispatch_.get_physical_device_format_properties(vulkan_.physical_device, format, &properties);
+    return properties;
+  }
+  static VkFormatFeatureFlags Features(const VkFormatProperties& props, VkImageTiling tiling) {
+    if (tiling == VK_IMAGE_TILING_OPTIMAL) return props.optimalTilingFeatures;
+    if (tiling == VK_IMAGE_TILING_LINEAR) return props.linearTilingFeatures;
+    return 0;  // A DRM modifier requires its own format query.
+  }
+  bool CanSample(const Image& image) const {
+    // RecordPictureFrom can supply larger Reals in a different format.
+    const auto caps = image.format == input_format_ ? input_caps_ : FormatProperties(image.format);
+    return (Features(caps, image.tiling) & kSample) == kSample;
+  }
+  bool HasOptimalFeatures(VkFormat format, VkFormatFeatureFlags features) const {
+    return (FormatProperties(format).optimalTilingFeatures & features) == features;
   }
 
   // ---- geometry ----------------------------------------------------------------------------------------------------------------------------
@@ -1276,6 +1307,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   VkPipeline rgba8_final_ = VK_NULL_HANDLE, rgba8_phase_ = VK_NULL_HANDLE, rgba8_clean_ = VK_NULL_HANDLE;
 #endif
   uint32_t width_ = 0, height_ = 0;
+  VkFormatProperties input_caps_{}, output_caps_{};
   VkFormat input_format_ = VK_FORMAT_UNDEFINED;
   VkFormat output_format_ = VK_FORMAT_UNDEFINED;
   std::vector<Level> levels_;

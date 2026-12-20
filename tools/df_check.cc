@@ -32,6 +32,15 @@ namespace {
 // Count only engine calls via its Vulkan dispatch resolver.
 uint64_t bytes;
 uint32_t fills;
+// Simulate a GPU with fewer linear-image features, and a direct 10-bit
+// target which supports storage but cannot be a blit destination.
+VKAPI_ATTR void VKAPI_CALL Formats(VkPhysicalDevice gpu, VkFormat format, VkFormatProperties* p) {
+  vkGetPhysicalDeviceFormatProperties(gpu, format, p);
+  p->linearTilingFeatures &= ~(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                               VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
+  if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+    p->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_BLIT_DST_BIT;
+}
 VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice d, const VkMemoryAllocateInfo* m, const VkAllocationCallbacks* a,
                                         VkDeviceMemory* out) {
   bytes += m->allocationSize;
@@ -65,6 +74,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceFn(VkDevice d, const char* name) 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* name) {
   if (!std::strcmp(name, "vkGetPhysicalDeviceProperties")) return PFN_vkVoidFunction(Properties);
   if (!std::strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(DeviceFn);
+  if (!std::strcmp(name, "vkGetPhysicalDeviceFormatProperties")) return PFN_vkVoidFunction(Formats);
   return vkGetInstanceProcAddr(i, name);
 }
 }  // namespace
@@ -264,6 +274,22 @@ int main(int argc, char** argv) {
     vkCmdCopyBufferToImage(cmd, buffer, im.image, im.layout, 1, &copy);
   }
   barrier();
+  // Invalid metadata must be rejected before recording. The original
+  // optimal images below must still work on the same context.
+  auto rejected = [&](const zerofg::Image& a, const zerofg::Image& out) {
+    auto status = dense ? dense->RecordPicture(cmd, a, images[1], out)
+                        : fg->Interpolate(cmd, 0, a, images[1], 0.5f, out);
+    REQUIRE(status == zerofg::Status::kUnsupported);
+  };
+  auto a = images[0], target = images[2];
+  a.tiling = target.tiling = VK_IMAGE_TILING_LINEAR;
+  rejected(a, images[2]);
+  rejected(images[0], target);
+  if (dense) {
+    target = images[2];
+    target.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    rejected(images[0], target);
+  }
   for (int k = 0; k < 4; ++k) {
     fills = 0;
     if (k == 3) {

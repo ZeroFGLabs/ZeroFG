@@ -99,7 +99,9 @@ it before the frames that need it, never in the middle of one.
   first use. Both shipped and source-compiled shaders support this option.
   Keep `BLIT_DST` support for RGBA8 at resize. The blit path needs a
   non-integer color format with `BLIT_DST` support and `TRANSFER_DST` usage.
-  A `UINT` or `SINT` output cannot receive the normalized picture.
+  A `UINT` or `SINT` output cannot receive the normalized picture. Supply
+  `Image::tiling` for linear images. The engine checks each image’s tiling
+  before recording. A DRM modifier would need its own format query.
 
 ## 4. Generate a frame
 
