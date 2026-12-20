@@ -130,11 +130,11 @@ class HudLayer::Impl {
     const VkDeviceSize tiles = VkDeviceSize(Groups(width, kTile)) * Groups(height, kTile);
     if (status == Status::kSuccess) {
       // In the worst case every tile needs the HUD put back. An indirect
-    // dispatch in one row would exceed the device limit on large pictures.
-    VkPhysicalDeviceProperties props{};
-    dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
-    grid_compose_ = tiles > props.limits.maxComputeWorkGroupCount[0];
-    status = tiles_.Create(vulkan_, dispatch_, 16 + tiles * 4,
+      // dispatch in one row would exceed the device limit on large pictures.
+      VkPhysicalDeviceProperties props{};
+      dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
+      grid_compose_ = tiles > props.limits.maxComputeWorkGroupCount[0];
+      status = tiles_.Create(vulkan_, dispatch_, 16 + tiles * 4,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     }
     if (status == Status::kSuccess) status = occupancy_.Create(vulkan_, dispatch_, tiles * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);

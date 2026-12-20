@@ -81,12 +81,12 @@ Call it outside the hot path, and again whenever the picture size or a format
 changes. It allocates the working resources and builds the pipelines, so call
 it before the frames that need it, never in the middle of one.
 
-- **Size.** Frame generation accepts 64–16,384 pixels per axis. `Resize`
-  returns `kUnsupported` if an image exceeds `maxImageDimension2D` or a
-  working buffer exceeds `maxStorageBufferRange`. For example, the
-  intermediate picture alone needs four bytes per pixel. Successful
-  allocation also depends on available memory. Generate at the size you
-  intend to display.
+- **Size.** Use 64–16,384 pixels per axis for frame generation, including
+  odd sizes. The device can impose lower limits. `Resize` checks
+  `maxImageDimension2D`, the image limits for each working format and
+  usage, and `maxStorageBufferRange`. The intermediate picture alone
+  needs four bytes per pixel in one buffer. A limit violation returns
+  `kUnsupported`. Allocation also requires enough free memory.
 - **Input format.** Any format your device can sample with linear filtering.
   If your real frames sit inside a larger image (padding, letterbox), pass an
   `active_rect`. Off-origin or larger-than-picture inputs need
@@ -101,7 +101,7 @@ it before the frames that need it, never in the middle of one.
   non-integer color format with `BLIT_DST` support and `TRANSFER_DST` usage.
   A `UINT` or `SINT` output cannot receive the normalized picture. Supply
   `Image::tiling` for linear images. The engine checks each image’s tiling
-  before recording. A DRM modifier would need its own format query.
+  before recording. DRM modifier tiling is unsupported.
 
 ## 4. Generate a frame
 
@@ -149,12 +149,9 @@ the layout you declared.
 
 ## 4b. The HUD (optional)
 
-A host that sees how the game draws its HUD can hand it over, and the HUD then
-stays crisp and in place over a moving world. Draw every HUD draw a second
-time, with the game's own blend, into two planes the size of the frame: one
-cleared to black (`p`) and one cleared to white (`w`). Every blend is
-`out = P + under * Q`, so `p` is what the HUD adds and `w - p` how much of the
-picture under it still shows, per channel.
+To keep a stationary HUD sharp, replay its draws with the original blend
+into two planes, one cleared to black (`p`) and one to white (`w`). Each
+channel follows `out = p + under * (w - p)`.
 
 ```cpp
 zerofg::Interpolator::HudPlanes hud_a{plane_p_of_a, plane_w_of_a};
@@ -163,17 +160,16 @@ status = zerofg->Interpolate(command_buffer, frame_context_index,
                              previous, current, 0.5f, output, hud_a, hud_b);
 ```
 
-The HUD that is the same in both frames and that both pairs of planes explain
-is lifted off them, the frame is generated without it, and the later frame's
-HUD is put back on exactly those pixels. A HUD that moves or changes stays in
-the frames, and the engine's own HUD hold keeps it in place where it can. Since
-1.2g (`GIT_TAG v1.2g`) the planes work at every phase: give the same planes to
-every phase of a pair (x3, x4) and only the first one takes the HUD out; the
-others reuse it. Planes may sit anywhere in
-their images (their own `active_rect`), in any sampled colour format; the frames
-must be `A2B10G10R10_UNORM_PACK32`. A missing plane, or one that does not fit,
-makes the call exactly the one without planes: the HUD path never fails a
-frame. Our PS2 test host drew the planes from the GS's own draw calls.
+Use `A2B10G10R10_UNORM_PACK32` for both real frames and the output.
+Each plane needs a sampleable, non-integer color view. Its `active_rect`
+must match the frame size and fit inside the backing image. Keep all
+inputs separate from the output. Missing or incompatible planes select
+ordinary interpolation. The real frames and output must still be valid.
+
+Pass the same planes for every phase of a pair. The first phase removes
+the stationary HUD where both plane pairs agree. Later phases reuse
+that work. Composition restores the later frame’s HUD on those pixels.
+Moving or changing elements remain in the interpolated frames.
 
 ## 5. Synchronize
 
@@ -279,7 +275,7 @@ resource it created.
 
 | Status | Meaning |
 | --- | --- |
-| `kSuccess` | recorded |
+| `kSuccess` | the requested operation succeeded |
 | `kInvalidArgument` | a handle, size, format, layout or usage does not match what `Resize` was called with |
-| `kUnsupported` | this device, size, format or phase cannot run ZeroFG: keep the normal path |
-| `kOutOfMemory`, `kVulkanError` | a Vulkan call failed; with `kAuto`, retrying on `kCompat` is worth one try |
+| `kUnsupported` | the requested feature, size, format or phase is unavailable |
+| `kOutOfMemory`, `kVulkanError` | check available memory and the Vulkan error before retrying |
