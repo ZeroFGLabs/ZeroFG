@@ -3,13 +3,18 @@
 // export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 // ./check frames.rgba
 // ./check --alloc
+// ./check source.bin --source  # exercise the internal DenseFlowSource picture path
+//
+// With synchronization validation enabled, look for SYNC-HAZARD on both
+// output streams. The source path writes packed A2B10G10R10 instead of RGBA8.
 //
 // Run both revisions on the same device, driver and build options, saving the
-// four RGBA8 frames in different files for cmp. The first three phases share a
+// four frames in separate output files for cmp. The first three phases share a
 // pair. Older revisions write the frames and then fail the single-fill check.
 // The byte count covers ZeroFG device allocations through Resize, before the
 // host allocates any of its own images. It varies with the driver's alignment.
 #include "zerofg/zerofg.h"
+#include "../src/algorithm.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,8 +52,14 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* na
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--compat"))) {
-    std::fprintf(stderr, "usage: check frames.rgba|--alloc [--compat]\n");
+  bool source = false, compat = false;
+  for (int i = 2; i < argc; ++i) {
+    if (!source && !std::strcmp(argv[i], "--source")) source = true;
+    else if (!compat && !std::strcmp(argv[i], "--compat")) compat = true;
+    else return 2;
+  }
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source]\n");
     return 2;
   }
   // Odd dimensions cover the partial tiles at both edges.
@@ -96,23 +107,28 @@ int main(int argc, char** argv) {
   info.capabilities.subgroup_supported_operations = group.supportedOperations;
   info.capabilities.subgroup_supported_stages = group.supportedStages;
   info.frame_context_count = 5;
-  if (argc == 3) info.backend = zerofg::Backend::kCompat;
-  auto fg = zerofg::Interpolator::Create(info);
+  if (compat) info.backend = zerofg::Backend::kCompat;
+  auto fg = source ? nullptr : zerofg::Interpolator::Create(info);
+  auto dense = source ? zerofg::CreateDenseFlowSource(info, 1, nullptr, true, true) : nullptr;
+  REQUIRE(fg || dense);
   const auto format = VK_FORMAT_R8G8B8A8_UNORM;
-  REQUIRE(fg);
+  auto resize = [&](uint32_t width, uint32_t height) {
+    return dense ? dense->Resize(width, height, format) : fg->Resize(width, height, format, format);
+  };
   if (!std::strcmp(argv[1], "--alloc")) {
     for (uint32_t height : {720u, 1080u, 2160u}) {
       const uint32_t width = 16 * height / 9;
       bytes = 0;
-      REQUIRE(fg->Resize(width, height, format, format) == zerofg::Status::kSuccess);
+      REQUIRE(resize(width, height) == zerofg::Status::kSuccess);
       std::printf("%ux%u allocated bytes %llu\n", width, height, (unsigned long long)bytes);
     }
     fg.reset();
+    dense.reset();
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
     return 0;
   }
-  REQUIRE(fg->Resize(w, h, format, format) == zerofg::Status::kSuccess);
+  REQUIRE(resize(w, h) == zerofg::Status::kSuccess);
   std::printf("%ux%u allocated bytes %llu\n", w, h, (unsigned long long)bytes);
 
   VkPhysicalDeviceMemoryProperties memory;
@@ -166,7 +182,7 @@ int main(int argc, char** argv) {
   copy.imageExtent = {w, h, 1};
   for (int k = 0; k < 3; ++k) {
     auto& im = images[k];
-    im.format = format;
+    im.format = source && k == 2 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : format;
     im.width = w;
     im.height = h;
     im.layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -175,7 +191,7 @@ int main(int argc, char** argv) {
                VK_IMAGE_USAGE_SAMPLED_BIT;
     VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ic.imageType = VK_IMAGE_TYPE_2D;
-    ic.format = format;
+    ic.format = im.format;
     ic.extent = copy.imageExtent;
     ic.arrayLayers = ic.mipLevels = 1;
     ic.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -187,7 +203,7 @@ int main(int argc, char** argv) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = im.image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = format;
+    vi.format = im.format;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     REQUIRE(vkCreateImageView(device, &vi, nullptr, &im.view) == VK_SUCCESS);
     VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -215,13 +231,25 @@ int main(int argc, char** argv) {
       images[0].sequence = 4;
       images[1].sequence = 5;
     }
-    REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], k == 3 ? 0.5f : 0.25f * (1 + k), images[2]) ==
-            zerofg::Status::kSuccess);
+    const float phase = k == 3 ? 0.5f : 0.25f * (1 + k);
+    if (dense) {
+      dense->SetPicturePhase(phase, k == 1 || k == 2);
+      REQUIRE(dense->RecordPicture(cmd, images[0], images[1], images[2]) == zerofg::Status::kSuccess);
+    } else {
+      REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], phase, images[2]) == zerofg::Status::kSuccess);
+    }
     barrier();
     copy.bufferOffset = (k + 2) * w * h * 4;
     vkCmdCopyImageToBuffer(cmd, images[2].image, images[2].layout, buffer, 1, &copy);
     barrier();
     std::printf("frame %d fills %u\n", k, fills);
+  }
+  const auto picture_fills = fills;
+  if (dense) {
+    // A request for flow alone must not clear a picture's tile list.
+    fills = 0;
+    REQUIRE(dense->RecordFlow(cmd, images[0], images[1]) == zerofg::Status::kSuccess);
+    REQUIRE(fills == 0);
   }
   REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -236,6 +264,7 @@ int main(int argc, char** argv) {
   REQUIRE(std::fclose(out) == 0);
   vkUnmapMemory(device, host);
   fg.reset();
+  dense.reset();
   vkDestroyCommandPool(device, pool, nullptr);
   for (int i = 0; i < 3; ++i) {
     vkDestroyImageView(device, images[i].view, nullptr);
@@ -246,5 +275,5 @@ int main(int argc, char** argv) {
   vkFreeMemory(device, host, nullptr);
   vkDestroyDevice(device, nullptr);
   vkDestroyInstance(instance, nullptr);
-  REQUIRE(fills == 1);
+  REQUIRE(picture_fills == 1);
 }

@@ -907,12 +907,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 
   // The flow unless this is another phase of the pair just recorded, then the picture (RC6: only the flow).
   void RecordFrame(VkCommandBuffer cmd, const Image* output_or_null, bool write_direct, bool flow) {
-    if (flow) RecordFlowPart(cmd);
+    if (flow) RecordFlowPart(cmd, output_or_null != nullptr);
     if (output_or_null) RecordPicturePart(cmd, *output_or_null, write_direct, flow);
   }
 
   // The pyramid and the flow: once per pair.
-  void RecordFlowPart(VkCommandBuffer cmd) {
+  void RecordFlowPart(VkCommandBuffer cmd, bool picture) {
     const VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     // Normally every internal image is rewritten. On a cache hit, A is the exact
     // former B and stays GENERAL; only the other pyramid bank is discarded.
@@ -957,16 +957,18 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (HudRule()) ++rule_pair_;
     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
     const int top = int(levels_.size()) - 1;
-    // Clear the first picture's flags and header together before camera search.
-    // Camera only writes c_pad[0], which the patch search then reads. Clearing
-    // the header again before the cut could race that read on the transfer stage.
-    if (product_) {
+    // The patch search binds the camera header even in a DenseFlowSource
+    // picture without camera estimation. Clear before that compute read,
+    // never after it. A flow-only request needs no picture cleanup.
+    if (product_ || (picture && kBaseClean)) {
       dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, kHeaderBytes + TileFlagBytes(), 0);
       if (PerPixelHud() && !hud_runs_zeroed_) {
         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);
         hud_runs_zeroed_ = true;
       }
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
+    if (product_) {
       Push cam;
       cam.a[0] = int32_t(levels_[size_t(top)].w); cam.a[1] = int32_t(levels_[size_t(top)].h);
       cam.a[2] = HudExcludeWord(); cam.a[3] = 1 << top;   // the HUD rule's exclusion (0: off)
@@ -1052,7 +1054,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // The final pass writes every pixel; the cleanup then redoes the tiles with a doubt. Zero's base without it (kBaseClean) records neither
     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
     const bool cleanup = product_ || kBaseClean;
-    if (cleanup && (!product_ || !first)) {
+    if (cleanup && !first) {
       if (product_) {
         // Preserve the pair's cut at word 14 on later phases. Reset only
         // the indirect arguments, count and tile flags for each picture.
