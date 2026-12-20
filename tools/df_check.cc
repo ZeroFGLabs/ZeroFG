@@ -1,0 +1,250 @@
+// Vulkan 1.3 offscreen check for the interpolator. Build and run on Linux with
+// c++ -std=c++17 -Iinclude tools/df_check.cc build/libzerofg.a -lvulkan -o check
+// export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+// ./check frames.rgba
+// ./check --alloc
+//
+// Run both revisions on the same device, driver and build options, saving the
+// four RGBA8 frames in different files for cmp. The first three phases share a
+// pair. Older revisions write the frames and then fail the single-fill check.
+// The byte count covers ZeroFG device allocations through Resize, before the
+// host allocates any of its own images. It varies with the driver's alignment.
+#include "zerofg/zerofg.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define REQUIRE(x)                              \
+  do {                                          \
+    if (!(x)) {                                 \
+      std::fprintf(stderr, "failed: %s\n", #x); \
+      std::exit(1);                             \
+    }                                           \
+  } while (0)
+namespace {
+// Count only engine calls via its Vulkan dispatch resolver.
+uint64_t bytes;
+uint32_t fills;
+VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice d, const VkMemoryAllocateInfo* m, const VkAllocationCallbacks* a,
+                                        VkDeviceMemory* out) {
+  bytes += m->allocationSize;
+  return vkAllocateMemory(d, m, a, out);
+}
+VKAPI_ATTR void VKAPI_CALL Fill(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t v) {
+  ++fills;
+  vkCmdFillBuffer(c, b, o, s, v);
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceFn(VkDevice d, const char* name) {
+  if (!std::strcmp(name, "vkAllocateMemory")) return PFN_vkVoidFunction(Allocate);
+  if (!std::strcmp(name, "vkCmdFillBuffer")) return PFN_vkVoidFunction(Fill);
+  return vkGetDeviceProcAddr(d, name);
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* name) {
+  if (!std::strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(DeviceFn);
+  return vkGetInstanceProcAddr(i, name);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--compat"))) {
+    std::fprintf(stderr, "usage: check frames.rgba|--alloc [--compat]\n");
+    return 2;
+  }
+  // Odd dimensions cover the partial tiles at both edges.
+  constexpr uint32_t w = 641, h = 361;
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.apiVersion = VK_API_VERSION_1_3;
+  VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  ci.pApplicationInfo = &app;
+  VkInstance instance;
+  REQUIRE(vkCreateInstance(&ci, nullptr, &instance) == VK_SUCCESS);
+  uint32_t n = 1;
+  VkPhysicalDevice gpu;
+  REQUIRE(vkEnumeratePhysicalDevices(instance, &n, &gpu) >= 0 && n);
+  vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
+  std::vector<VkQueueFamilyProperties> families(n);
+  vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families.data());
+  uint32_t family = 0;
+  while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+  REQUIRE(family < n);
+  float priority = 1.f;
+  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  qci.queueFamilyIndex = family;
+  qci.queueCount = 1;
+  qci.pQueuePriorities = &priority;
+  VkPhysicalDeviceFeatures features{};
+  features.shaderStorageImageExtendedFormats = VK_TRUE;
+  VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  f13.synchronization2 = f13.maintenance4 = VK_TRUE;
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f13};
+  dci.queueCreateInfoCount = 1;
+  dci.pQueueCreateInfos = &qci;
+  dci.pEnabledFeatures = &features;
+  VkDevice device;
+  REQUIRE(vkCreateDevice(gpu, &dci, nullptr, &device) == VK_SUCCESS);
+  VkQueue queue;
+  vkGetDeviceQueue(device, family, 0, &queue);
+  zerofg::CreateInfo info{};
+  info.vulkan = {instance, gpu, device, InstanceFn};
+  info.capabilities.effective_api_version = app.apiVersion;
+  info.capabilities.synchronization2_enabled = info.capabilities.shader_storage_image_extended_formats_enabled = true;
+  VkPhysicalDeviceSubgroupProperties group{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &group};
+  vkGetPhysicalDeviceProperties2(gpu, &props);
+  info.capabilities.subgroup_size = group.subgroupSize;
+  info.capabilities.subgroup_supported_operations = group.supportedOperations;
+  info.capabilities.subgroup_supported_stages = group.supportedStages;
+  info.frame_context_count = 5;
+  if (argc == 3) info.backend = zerofg::Backend::kCompat;
+  auto fg = zerofg::Interpolator::Create(info);
+  const auto format = VK_FORMAT_R8G8B8A8_UNORM;
+  REQUIRE(fg);
+  if (!std::strcmp(argv[1], "--alloc")) {
+    for (uint32_t height : {720u, 1080u, 2160u}) {
+      const uint32_t width = 16 * height / 9;
+      bytes = 0;
+      REQUIRE(fg->Resize(width, height, format, format) == zerofg::Status::kSuccess);
+      std::printf("%ux%u allocated bytes %llu\n", width, height, (unsigned long long)bytes);
+    }
+    fg.reset();
+    vkDestroyDevice(device, nullptr);
+    vkDestroyInstance(instance, nullptr);
+    return 0;
+  }
+  REQUIRE(fg->Resize(w, h, format, format) == zerofg::Status::kSuccess);
+  std::printf("%ux%u allocated bytes %llu\n", w, h, (unsigned long long)bytes);
+
+  VkPhysicalDeviceMemoryProperties memory;
+  vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
+  auto allocate = [&](VkMemoryRequirements req, VkMemoryPropertyFlags flags) {
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    uint32_t& i = ai.memoryTypeIndex;
+    while (i < memory.memoryTypeCount &&
+           (!(req.memoryTypeBits & (1u << i)) || (memory.memoryTypes[i].propertyFlags & flags) != flags))
+      ++i;
+    REQUIRE(i < memory.memoryTypeCount);
+    VkDeviceMemory mem;
+    REQUIRE(vkAllocateMemory(device, &ai, nullptr, &mem) == VK_SUCCESS);
+    return mem;
+  };
+  VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pci.queueFamilyIndex = family;
+  VkCommandPool pool;
+  REQUIRE(vkCreateCommandPool(device, &pci, nullptr, &pool) == VK_SUCCESS);
+  VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cai.commandPool = pool;
+  cai.commandBufferCount = 1;
+  VkCommandBuffer cmd;
+  REQUIRE(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  REQUIRE(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+  // Order host uploads and readbacks only. Do not insert barriers inside Interpolate.
+  auto barrier = [&]() {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
+                         nullptr);
+  };
+  VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bi.size = w * h * 4 * 6;
+  bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  VkBuffer buffer;
+  REQUIRE(vkCreateBuffer(device, &bi, nullptr, &buffer) == VK_SUCCESS);
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(device, buffer, &req);
+  auto host = allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  REQUIRE(vkBindBufferMemory(device, buffer, host, 0) == VK_SUCCESS);
+  void* mapped;
+  REQUIRE(vkMapMemory(device, host, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+  auto data = static_cast<uint32_t*>(mapped);
+  zerofg::Image images[3]{};
+  VkDeviceMemory mem[3];
+  VkBufferImageCopy copy{};
+  copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copy.imageExtent = {w, h, 1};
+  for (int k = 0; k < 3; ++k) {
+    auto& im = images[k];
+    im.format = format;
+    im.width = w;
+    im.height = h;
+    im.layout = VK_IMAGE_LAYOUT_GENERAL;
+    im.sequence = k + 1;
+    im.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ic.imageType = VK_IMAGE_TYPE_2D;
+    ic.format = format;
+    ic.extent = copy.imageExtent;
+    ic.arrayLayers = ic.mipLevels = 1;
+    ic.samples = VK_SAMPLE_COUNT_1_BIT;
+    ic.usage = im.usage;
+    REQUIRE(vkCreateImage(device, &ic, nullptr, &im.image) == VK_SUCCESS);
+    vkGetImageMemoryRequirements(device, im.image, &req);
+    mem[k] = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    REQUIRE(vkBindImageMemory(device, im.image, mem[k], 0) == VK_SUCCESS);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = im.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    REQUIRE(vkCreateImageView(device, &vi, nullptr, &im.view) == VK_SUCCESS);
+    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.image = im.image;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.newLayout = im.layout;
+    ib.subresourceRange = vi.subresourceRange;
+    ib.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &ib);
+    if (k == 2) break;
+    // Shift a tiled pattern by six pixels between the Reals.
+    for (uint32_t y = 0; y < h; y++)
+      for (uint32_t x = 0; x < w; x++) {
+        const uint32_t a = x - 6 * k;  // wrap the leftmost strip
+        data[(k * h + y) * w + x] = 0xff000000 | (((a / 13) ^ (y / 16)) * 1341129 & 0xffffff);
+      }
+    copy.bufferOffset = k * w * h * 4;
+    vkCmdCopyBufferToImage(cmd, buffer, im.image, im.layout, 1, &copy);
+  }
+  barrier();
+  for (int k = 0; k < 4; ++k) {
+    fills = 0;
+    if (k == 3) {
+      images[0].sequence = 4;
+      images[1].sequence = 5;
+    }
+    REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], k == 3 ? 0.5f : 0.25f * (1 + k), images[2]) ==
+            zerofg::Status::kSuccess);
+    barrier();
+    copy.bufferOffset = (k + 2) * w * h * 4;
+    vkCmdCopyImageToBuffer(cmd, images[2].image, images[2].layout, buffer, 1, &copy);
+    barrier();
+    std::printf("frame %d fills %u\n", k, fills);
+  }
+  REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  REQUIRE(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+  REQUIRE(vkQueueWaitIdle(queue) == VK_SUCCESS);
+  const auto* frames = data + w * h * 2;
+  REQUIRE(std::memcmp(frames, frames + 2 * w * h, w * h * 4) != 0);
+  auto* out = std::fopen(argv[1], "wb");
+  REQUIRE(out && std::fwrite(frames, w * h * 4, 4, out) == 4);
+  REQUIRE(std::fclose(out) == 0);
+  vkUnmapMemory(device, host);
+  fg.reset();
+  vkDestroyCommandPool(device, pool, nullptr);
+  for (int i = 0; i < 3; ++i) {
+    vkDestroyImageView(device, images[i].view, nullptr);
+    vkDestroyImage(device, images[i].image, nullptr);
+    vkFreeMemory(device, mem[i], nullptr);
+  }
+  vkDestroyBuffer(device, buffer, nullptr);
+  vkFreeMemory(device, host, nullptr);
+  vkDestroyDevice(device, nullptr);
+  vkDestroyInstance(instance, nullptr);
+  REQUIRE(fills == 1);
+}
