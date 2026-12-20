@@ -3,6 +3,7 @@
 // export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 // ./check frames.rgba
 // ./check grid.rgba --grid && cmp frames.rgba grid.rgba  # force 2D cleanup
+// ./check hud.bin --hud && ./check hud2.bin --hud --grid && cmp hud.bin hud2.bin
 // ./check --alloc
 // ./check source.bin --source  # exercise the internal DenseFlowSource picture path
 // ./check split.bin --split    # compare direct and blitted pictures above the motion resolution
@@ -82,16 +83,17 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* na
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool source = false, compat = false;
+  bool source = false, compat = false, hud = false;
   for (int i = 2; i < argc; ++i) {
     if (!source && !std::strcmp(argv[i], "--source")) source = true;
     else if (!split && !std::strcmp(argv[i], "--split")) split = true;
+    else if (!hud && !std::strcmp(argv[i], "--hud")) hud = true;
     else if (!grid && !std::strcmp(argv[i], "--grid")) grid = true;
     else if (!compat && !std::strcmp(argv[i], "--compat")) compat = true;
     else return 2;
   }
-  if (argc < 2 || (split && (source || !std::strcmp(argv[1], "--alloc")))) {
-    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source|--split] [--grid]\n");
+  if (argc < 2 || (split && source) || (hud && (source || split)) || ((split || hud) && !std::strcmp(argv[1], "--alloc"))) {
+    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source|--split|--hud] [--grid]\n");
     return 2;
   }
   source = source || split;
@@ -144,7 +146,7 @@ int main(int argc, char** argv) {
   auto fg = source ? nullptr : zerofg::Interpolator::Create(info);
   auto dense = source ? zerofg::CreateDenseFlowSource(info, 1, nullptr, true, true) : nullptr;
   REQUIRE(fg || dense);
-  const auto format = VK_FORMAT_R8G8B8A8_UNORM;
+  const auto format = hud ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
   if (!dense) {
     // A normalized picture cannot be blitted to integer or depth outputs,
     // even when their format features include BLIT_DST.
@@ -245,7 +247,8 @@ int main(int argc, char** argv) {
   auto data = static_cast<uint32_t*>(mapped);
   // Images 0..2 are the full pair and output. In split mode add 3..5 for
   // the half-sized pair and output, then 6 for a full-size blit destination.
-  const int count = split ? 7 : 3;
+  // In HUD mode 3 and 4 are the black and white planes.
+  const int count = split ? 7 : (hud ? 5 : 3);
   zerofg::Image images[7]{};
   VkDeviceMemory mem[7];
   VkBufferImageCopy copy{};
@@ -253,7 +256,7 @@ int main(int argc, char** argv) {
   copy.imageExtent = {w, h, 1};
   for (int k = 0; k < count; ++k) {
     auto& im = images[k];
-    const bool half = k >= 3 && k < 6, output = k == 2 || k >= 5;
+    const bool half = split && k >= 3 && k < 6, output = k == 2 || k >= 5;
     im.format = source && output ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : format;
     im.width = half ? w / 2 : w;
     im.height = half ? h / 2 : h;
@@ -288,6 +291,13 @@ int main(int argc, char** argv) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                          &ib);
     if (output) continue;
+    if (hud && k > 2) {
+      // A stationary half-transparent HUD covers every tile.
+      const float p = k == 3 ? 0.25f : 0.75f;
+      VkClearColorValue color{{p, p, p, 1.f}};
+      vkCmdClearColorImage(cmd, im.image, im.layout, &color, 1, &vi.subresourceRange);
+      continue;
+    }
     if (half) {
       VkBufferImageCopy motion = copy;
       motion.bufferOffset = (k - 3) * w * h * 4;
@@ -300,7 +310,10 @@ int main(int argc, char** argv) {
     for (uint32_t y = 0; y < h; y++)
       for (uint32_t x = 0; x < w; x++) {
         const uint32_t a = x - 6 * k;  // wrap the leftmost strip
-        data[(k * h + y) * w + x] = 0xff000000 | (((a / 13) ^ (y / 16)) * 1341129 & 0xffffff);
+        const uint32_t q = ((a / 13) ^ (y / 16)) * 1341129;
+        data[(k * h + y) * w + x] = hud
+            ? 0xc0000000u | (384 + (q & 255)) | ((384 + ((q >> 8) & 255)) << 10) | ((384 + ((q >> 16) & 255)) << 20)
+            : 0xff000000u | (q & 0xffffff);
       }
     copy.bufferOffset = k * w * h * 4;
     vkCmdCopyBufferToImage(cmd, buffer, im.image, im.layout, 1, &copy);
@@ -333,6 +346,7 @@ int main(int argc, char** argv) {
       rejected(images[0], target);
     }
   }
+  zerofg::Interpolator::HudPlanes overlay{images[3], images[4]};
   for (int k = 0; k < 4; ++k) {
     fills = 0;
     if (k == 3 && !split) {
@@ -355,6 +369,8 @@ int main(int argc, char** argv) {
     } else if (dense) {
       dense->SetPicturePhase(phase, k == 1 || k == 2);
       REQUIRE(dense->RecordPicture(cmd, images[0], images[1], images[2]) == zerofg::Status::kSuccess);
+    } else if (hud) {
+      REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], phase, images[2], overlay, overlay) == zerofg::Status::kSuccess);
     } else {
       REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], phase, images[2]) == zerofg::Status::kSuccess);
     }
@@ -378,7 +394,15 @@ int main(int argc, char** argv) {
     REQUIRE(dense->RecordFlow(cmd, motion[0], motion[1]) == zerofg::Status::kSuccess);
     REQUIRE(fills == 0);
   }
-  REQUIRE(indirect == (grid ? 0u : 4u));
+  if (hud) {
+    // A nominally full rect on a smaller plane must take the plain path.
+    overlay.p.width = w - 1;
+    overlay.p.active_rect = {0, 0, w, h};
+    fills = 0;
+    REQUIRE(fg->Interpolate(cmd, 4, images[0], images[1], 0.5f, images[2], overlay, overlay) == zerofg::Status::kSuccess);
+    REQUIRE(fills == 1);
+  }
+  REQUIRE(indirect == (grid ? 0u : (hud ? 9u : 4u)));
   REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
@@ -414,6 +438,6 @@ int main(int argc, char** argv) {
   vkFreeMemory(device, host, nullptr);
   vkDestroyDevice(device, nullptr);
   vkDestroyInstance(instance, nullptr);
-  REQUIRE(picture_fills == 1);
+  REQUIRE(picture_fills == (hud ? 3u : 1u));
   REQUIRE(midpoint_matches);
 }
