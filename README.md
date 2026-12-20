@@ -248,10 +248,18 @@ This builds the static library `zerofg` (alias `zerofg::zerofg`). The shaders
 ship compiled (`shaders/prebuilt`), so a host needs no shader tools. With
 Python 3, `glslangValidator` and `spirv-opt` from the Vulkan SDK (set
 `VULKAN_SDK`, or put both on `PATH`) they are compiled from `shaders/`
-instead; `-DZEROFG_PREBUILT_SHADERS=ON|OFF` forces one or the other. After
-changing a shader, build `zerofg_update_prebuilt_shaders` and commit
-`shaders/prebuilt` with it (`zerofg_check_prebuilt_shaders` fails while they
-differ). The Vulkan headers come from
+instead. `-DZEROFG_PREBUILT_SHADERS=ON|OFF` forces one or the other.
+
+For byte-for-byte checks use glslang 16.7.0 and SPIRV-Tools v2026.5
+(Vulkan SDK packages 1.4.370.0). Other versions can assign different SPIR-V
+IDs. Set `ZEROFG_GLSLANG_VALIDATOR` and `ZEROFG_SPIRV_OPT` as CMake file paths
+to select specific binaries. In a fresh build with default shader options,
+use `cmake --build build --target zerofg_check_prebuilt_shaders`. After changing
+a shader, build `zerofg_update_prebuilt_shaders` and commit the changed
+headers. Both targets cover the default and optional RGBA8 formats, even
+when the library itself is built without direct RGBA8 output.
+
+The Vulkan headers come from
 `find_package(Vulkan)`, or from `-DZEROFG_VULKAN_HEADERS_DIR=<dir>`; with the
 Android NDK toolchain, the NDK's own headers are used. The library never links
 a Vulkan loader: every entry point comes from the `vkGetInstanceProcAddr` you
