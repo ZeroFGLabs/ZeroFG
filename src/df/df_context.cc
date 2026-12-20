@@ -258,7 +258,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       return Status::kUnsupported;
     }
     const bool direct = output_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    if (!direct && !HasOptimalFeatures(output_format, VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+    if (!direct && (!IsColorBlitTarget(output_format) || !HasOptimalFeatures(output_format, VK_FORMAT_FEATURE_BLIT_DST_BIT))) {
       return Status::kUnsupported;
     }
 

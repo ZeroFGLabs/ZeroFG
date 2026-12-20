@@ -94,8 +94,9 @@ it before the frames that need it, never in the middle of one.
   images and that output has `STORAGE` usage. This skips the 10-bit intermediate
   and its blit, so rounding can differ. The extra pipelines are created on
   first use. Both shipped and source-compiled shaders support this option.
-  Keep `BLIT_DST` support for RGBA8 at resize. Outputs that take the blit
-  path still need `TRANSFER_DST` usage, including pictures without `STORAGE`.
+  Keep `BLIT_DST` support for RGBA8 at resize. The blit path needs a
+  non-integer color format with `BLIT_DST` support and `TRANSFER_DST` usage.
+  A `UINT` or `SINT` output cannot receive the normalized picture.
 
 ## 4. Generate a frame
 

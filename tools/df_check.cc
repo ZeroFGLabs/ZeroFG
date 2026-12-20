@@ -112,6 +112,12 @@ int main(int argc, char** argv) {
   auto dense = source ? zerofg::CreateDenseFlowSource(info, 1, nullptr, true, true) : nullptr;
   REQUIRE(fg || dense);
   const auto format = VK_FORMAT_R8G8B8A8_UNORM;
+  if (!dense) {
+    // A normalized picture cannot be blitted to integer or depth outputs,
+    // even when their format features include BLIT_DST.
+    for (VkFormat output : {VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_D32_SFLOAT})
+      REQUIRE(fg->Resize(w, h, format, output) == zerofg::Status::kUnsupported);
+  }
   auto resize = [&](uint32_t width, uint32_t height) {
     return dense ? dense->Resize(width, height, format) : fg->Resize(width, height, format, format);
   };
