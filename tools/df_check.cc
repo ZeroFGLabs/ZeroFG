@@ -2,6 +2,7 @@
 // c++ -std=c++17 -Iinclude tools/df_check.cc build/libzerofg.a -lvulkan -o check
 // export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 // ./check frames.rgba
+// ./check grid.rgba --grid && cmp frames.rgba grid.rgba  # force 2D cleanup
 // ./check --alloc
 // ./check source.bin --source  # exercise the internal DenseFlowSource picture path
 //
@@ -40,12 +41,25 @@ VKAPI_ATTR void VKAPI_CALL Fill(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, V
   ++fills;
   vkCmdFillBuffer(c, b, o, s, v);
 }
+bool grid = false;
+uint32_t indirect = 0;
+VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice gpu, VkPhysicalDeviceProperties* props) {
+  vkGetPhysicalDeviceProperties(gpu, props);
+  // 641x361 has 943 cleanup tiles and at most 450 quad patch groups.
+  if (grid) props->limits.maxComputeWorkGroupCount[0] = 800;
+}
+VKAPI_ATTR void VKAPI_CALL Indirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
+  ++indirect;
+  vkCmdDispatchIndirect(cmd, buffer, offset);
+}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceFn(VkDevice d, const char* name) {
+  if (!std::strcmp(name, "vkCmdDispatchIndirect")) return PFN_vkVoidFunction(Indirect);
   if (!std::strcmp(name, "vkAllocateMemory")) return PFN_vkVoidFunction(Allocate);
   if (!std::strcmp(name, "vkCmdFillBuffer")) return PFN_vkVoidFunction(Fill);
   return vkGetDeviceProcAddr(d, name);
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* name) {
+  if (!std::strcmp(name, "vkGetPhysicalDeviceProperties")) return PFN_vkVoidFunction(Properties);
   if (!std::strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(DeviceFn);
   return vkGetInstanceProcAddr(i, name);
 }
@@ -55,11 +69,12 @@ int main(int argc, char** argv) {
   bool source = false, compat = false;
   for (int i = 2; i < argc; ++i) {
     if (!source && !std::strcmp(argv[i], "--source")) source = true;
+    else if (!grid && !std::strcmp(argv[i], "--grid")) grid = true;
     else if (!compat && !std::strcmp(argv[i], "--compat")) compat = true;
     else return 2;
   }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source]\n");
+    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source] [--grid]\n");
     return 2;
   }
   // Odd dimensions cover the partial tiles at both edges.
@@ -257,6 +272,7 @@ int main(int argc, char** argv) {
     REQUIRE(dense->RecordFlow(cmd, images[0], images[1]) == zerofg::Status::kSuccess);
     REQUIRE(fills == 0);
   }
+  REQUIRE(indirect == (grid ? 0u : 4u));
   REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;

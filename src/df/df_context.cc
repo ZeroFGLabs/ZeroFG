@@ -292,6 +292,15 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
                 (capabilities_.subgroup_supported_operations & shuffle) == shuffle &&
                 (capabilities_.subgroup_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
     PlanLevels();
+    VkPhysicalDeviceProperties props{};
+    dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
+    const uint32_t max_x = props.limits.maxComputeWorkGroupCount[0];
+    // A quad workgroup handles eight patches in a flat dispatch. The
+    // subgroup and workgroup variants use X and Y separately.
+    if (Groups(max_patches_, 8) > max_x) use_quad_ = false;
+    // The cleanup list can contain every 16x16 tile. Check the worst case
+    // before recording an indirect command whose count comes from the GPU.
+    grid_cleanup_ = Groups(PictureW(), 16) * Groups(PictureH(), 16) > max_x;
 
     Status status = CreateWorkingResources();
     if (status == Status::kSuccess) status = CreatePasses();
@@ -440,6 +449,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int ProductOpts() const { return product_ ? (HudRule() && kHudReplace ? kProductOpts & ~64 : kProductOpts) : 0; }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0); }
+  int CleanOpts() const { return grid_cleanup_ ? 2 : 1; }
   bool Phased() const { return std::abs(phase_ - 0.5f) > 0.0001f; }
   bool PerPixelHud() const { return (ProductOpts() & 64) != 0; }
   bool HudRule() const { return product_ && kHudRule && HudCellsFit(width_, height_); }
@@ -623,7 +633,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 #ifdef ZFG_DF_DIRECT_RGBA8
     if (write_direct && output_format_ == VK_FORMAT_R8G8B8A8_UNORM) {
       if ((product_ || kBaseClean) && !rgba8_clean_ &&
-          !CreatePipeline(P(Stage::kClean).layout, zerofg_df_clean_t_rgba8_spv, sizeof(zerofg_df_clean_t_rgba8_spv), 0, 1, &rgba8_clean_))
+          !CreatePipeline(P(Stage::kClean).layout, zerofg_df_clean_t_rgba8_spv, sizeof(zerofg_df_clean_t_rgba8_spv), 0, CleanOpts(), &rgba8_clean_))
         return false;
       if (Phased())
         return rgba8_phase_ || CreatePipeline(final_pass.layout, zerofg_df_final_phase_rgba8_spv, sizeof(zerofg_df_final_phase_rgba8_spv), 0, FinalOpts(), &rgba8_phase_);
@@ -723,7 +733,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, ZFG_DF_DENSE_K) &&
         MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, ZFG_DF_DENSE_K) &&
         MakePass(&passes_[uint32_t(Stage::kFinal)], zerofg_df_final_spv, sizeof(zerofg_df_final_spv), DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
-        MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, 1) &&
+        MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, CleanOpts()) &&
         MakePass(&passes_[uint32_t(Stage::kCList)], zerofg_df_clist_spv, sizeof(zerofg_df_clist_spv), DfBindings(false, true), 64, 1) &&
         MakePass(&passes_[uint32_t(Stage::kCut)], zerofg_df_cut_spv, sizeof(zerofg_df_cut_spv), DfBindings(false, true), 64, sets) &&
         MakePass(&passes_[uint32_t(Stage::kCam)], zerofg_df_cam_spv, sizeof(zerofg_df_cam_spv), DfBindings(false, true), 64, sets) &&
@@ -1154,7 +1164,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clean_pipeline);
       dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[pass.stride * slot_], 0, nullptr);
       dispatch_.cmd_push_constants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clean), &clean);
-      cmd_dispatch_indirect_(cmd, clean_.buffer(), 0);
+      if (grid_cleanup_)
+        dispatch_.cmd_dispatch(cmd, Groups(PictureW(), 16), Groups(PictureH(), 16), 1);
+      else
+        cmd_dispatch_indirect_(cmd, clean_.buffer(), 0);
 #ifdef ZFG_DF_PROFILE
       ProfMark(cmd, uint8_t(Stage::kClean));
 #endif
@@ -1248,6 +1261,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   bool initialized_ = false;
   bool use_subgroup_ = false;
   bool use_quad_ = false;
+  bool grid_cleanup_ = false;
   bool direct_output_ = false;
 #ifdef ZFG_DF_DIRECT_RGBA8
   VkPipeline rgba8_final_ = VK_NULL_HANDLE, rgba8_phase_ = VK_NULL_HANDLE, rgba8_clean_ = VK_NULL_HANDLE;
