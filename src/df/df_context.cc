@@ -147,7 +147,15 @@ constexpr uint32_t kCutLevelWidth = 128;
 #endif
 constexpr int kProductOpts = (31 | 32 | 64 | 128 | 256 | 512) & ~(ZFG_DF_PRODUCT_DROP);  // RZ+ (2026-11-20): 32 the camera start, 64 the HUD hold, 128 the cut over the lit points; 1.2.1: 256 the flow guided by colour (shaders/df/df_common.glsl), 512 the Advanced VTF Filter (Vector Trail Fill): the halo disguised as the background's motion (shaders/df/df_halo.comp, df_clean_t.comp)
 
-uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
+constexpr uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
+
+// df_common.glsl packs two 12-bit counts. A 4096th cell decodes as zero
+// and the blend indexes before the buffer. Keep the per-pixel hold there.
+constexpr bool HudCellsFit(uint32_t w, uint32_t h) {
+  return Groups(w, 4) <= 0xfff && Groups(h, 4) <= 0xfff;
+}
+static_assert(HudCellsFit(16380, 16380));
+static_assert(!HudCellsFit(16381, 64) && !HudCellsFit(64, 16381));
 
 ActiveRect ResolveRect(const Image& image) {
   if (image.active_rect.width == 0 || image.active_rect.height == 0) {
@@ -434,7 +442,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0); }
   bool Phased() const { return std::abs(phase_ - 0.5f) > 0.0001f; }
   bool PerPixelHud() const { return (ProductOpts() & 64) != 0; }
-  bool HudRule() const { return product_ && kHudRule; }
+  bool HudRule() const { return product_ && kHudRule && HudCellsFit(width_, height_); }
   // The rule's cells lie on the flow's Reals (the search reads them); the apply maps the picture onto them.
   uint32_t RuleCellsW() const { return Groups(width_, 4); }
   uint32_t RuleCellsH() const { return Groups(height_, 4); }
