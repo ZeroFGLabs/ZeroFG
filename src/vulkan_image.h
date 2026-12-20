@@ -64,7 +64,7 @@ class OwnedImage {
                 uint32_t layers = 1) {
     if (vulkan.physical_device == VK_NULL_HANDLE ||
         vulkan.device == VK_NULL_HANDLE ||
-        width == 0 || height == 0 ||
+        width == 0 || height == 0 || layers == 0 ||
         format == VK_FORMAT_UNDEFINED) {
       return Status::kInvalidArgument;
     }
@@ -83,6 +83,20 @@ class OwnedImage {
     image_info.usage = usage;
     image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    // A format and usage combination can have a smaller limit than
+    // maxImageDimension2D. Check once per allocation, including lazy images.
+    VkImageFormatProperties limits{};
+    const auto result = dispatch.get_physical_device_image_format_properties(
+        vulkan.physical_device, format, image_info.imageType, image_info.tiling,
+        usage, image_info.flags, &limits);
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return Status::kUnsupported;
+    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+      return Status::kOutOfMemory;
+    if (result != VK_SUCCESS) return Status::kVulkanError;
+    if (width > limits.maxExtent.width || height > limits.maxExtent.height ||
+        layers > limits.maxArrayLayers || !(limits.sampleCounts & image_info.samples))
+      return Status::kUnsupported;
 
     if (dispatch.create_image(
             vulkan.device, &image_info, vulkan.allocator, &image_) !=

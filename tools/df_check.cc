@@ -55,7 +55,14 @@ VKAPI_ATTR void VKAPI_CALL Fill(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, V
 }
 bool grid = false;
 // Reduce reported limits one at a time. No oversize work is submitted.
-enum class Limit { None, Image, Storage } limit = Limit::None;
+enum class Limit { None, Image, Storage, Format } limit = Limit::None;
+VKAPI_ATTR VkResult VKAPI_CALL ImageLimits(VkPhysicalDevice gpu, VkFormat format, VkImageType type, VkImageTiling tiling,
+                                           VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* p) {
+  const auto result = vkGetPhysicalDeviceImageFormatProperties(gpu, format, type, tiling, usage, flags, p);
+  if (result == VK_SUCCESS && limit == Limit::Format && format == VK_FORMAT_R16_SFLOAT)
+    p->maxExtent.width = 1;  // Stand-in fits, first real pyramid level does not.
+  return result;
+}
 uint32_t indirect = 0;
 VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice gpu, VkPhysicalDeviceProperties* props) {
   vkGetPhysicalDeviceProperties(gpu, props);
@@ -76,6 +83,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceFn(VkDevice d, const char* name) 
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* name) {
   if (!std::strcmp(name, "vkGetPhysicalDeviceProperties")) return PFN_vkVoidFunction(Properties);
+  if (!std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties")) return PFN_vkVoidFunction(ImageLimits);
   if (!std::strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(DeviceFn);
   if (!std::strcmp(name, "vkGetPhysicalDeviceFormatProperties")) return PFN_vkVoidFunction(Formats);
   return vkGetInstanceProcAddr(i, name);
@@ -198,6 +206,10 @@ int main(int argc, char** argv) {
     }
     limit = Limit::None;
   }
+  limit = Limit::Format;
+  REQUIRE(resize(split ? w / 2 : w, split ? h / 2 : h) == zerofg::Status::kUnsupported);
+  limit = Limit::None;
+  bytes = start;  // Count only the successful resize below.
   REQUIRE(resize(split ? w / 2 : w, split ? h / 2 : h) == zerofg::Status::kSuccess);
   std::printf("%ux%u allocated bytes %llu\n", w, h, (unsigned long long)bytes);
 
