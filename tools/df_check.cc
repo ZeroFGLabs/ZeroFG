@@ -116,6 +116,15 @@ int main(int argc, char** argv) {
   uint32_t n = 1;
   VkPhysicalDevice gpu;
   REQUIRE(vkEnumeratePhysicalDevices(instance, &n, &gpu) >= 0 && n);
+  if (split) {
+    VkFormatProperties caps{};
+    vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &caps);
+    if (!(caps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+      std::fprintf(stderr, "skip --split: A2B10G10R10 cannot receive a blit on this device\n");
+      vkDestroyInstance(instance, nullptr);
+      return 77;
+    }
+  }
   vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
   std::vector<VkQueueFamilyProperties> families(n);
   vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families.data());

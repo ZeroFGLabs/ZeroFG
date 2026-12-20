@@ -149,11 +149,13 @@ constexpr int kProductOpts = (31 | 32 | 64 | 128 | 256 | 512) & ~(ZFG_DF_PRODUCT
 
 constexpr uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
 
-// df_common.glsl packs two 12-bit counts. A 4096th cell decodes as zero
-// and the blend indexes before the buffer. Keep the per-pixel hold there.
-constexpr bool HudCellsFit(uint32_t w, uint32_t h) {
-  return Groups(w, 4) <= 0xfff && Groups(h, 4) <= 0xfff;
+// df_common.glsl unpacks two 12-bit counts and a signed high byte.
+// A 4096th cell decodes as zero and a scale of 128 becomes negative.
+// Retain the per-pixel hold whenever the cell blend cannot be encoded.
+constexpr bool HudCellsFit(uint32_t w, uint32_t h, uint32_t scale = 1) {
+  return Groups(w, 4) <= 0xfff && Groups(h, 4) <= 0xfff && scale > 0 && scale <= 0x7f;
 }
+static_assert(HudCellsFit(64, 64, 127) && !HudCellsFit(64, 64, 128));
 static_assert(HudCellsFit(16380, 16380));
 static_assert(!HudCellsFit(16381, 64) && !HudCellsFit(64, 16381));
 
@@ -495,7 +497,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int CleanOpts() const { return grid_cleanup_ ? 2 : 1; }
   bool Phased() const { return std::abs(phase_ - 0.5f) > 0.0001f; }
   bool PerPixelHud() const { return (ProductOpts() & 64) != 0; }
-  bool HudRule() const { return product_ && kHudRule && HudCellsFit(width_, height_); }
+  bool HudRule() const { return product_ && kHudRule && width_ && HudCellsFit(width_, height_, PictureW() / width_); }
   // The rule's cells lie on the flow's Reals (the search reads them); the apply maps the picture onto them.
   uint32_t RuleCellsW() const { return Groups(width_, 4); }
   uint32_t RuleCellsH() const { return Groups(height_, 4); }
