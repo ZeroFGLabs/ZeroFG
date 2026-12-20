@@ -218,20 +218,26 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   void ForgetStart() override { have_last_ = false; }
   void SetPairRepeat(bool repeat) override { pair_repeat_ = repeat; }
   void SetPictureSize(uint32_t width, uint32_t height) override {
-    picture_w_ = width;
-    picture_h_ = height;
+    requested_picture_ = {width, height};
   }
   Status RecordPictureFrom(VkCommandBuffer command_buffer, const Image& previous, const Image& current, const Image& picture_previous, const Image& picture_current, const Image& output) override {
-    if (output.image == VK_NULL_HANDLE || output.view == VK_NULL_HANDLE || output.width != PictureW() || output.height != PictureH() || output.format != output_format_ ||
-        output.layout == VK_IMAGE_LAYOUT_UNDEFINED || picture_previous.view == VK_NULL_HANDLE || picture_current.view == VK_NULL_HANDLE ||
-        picture_previous.layout == VK_IMAGE_LAYOUT_UNDEFINED || picture_current.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-      InvalidatePyramidCache();
-      return Status::kInvalidArgument;
-    }
     const float phase = picture_phase_;
     const bool repeat = picture_repeat_;
     picture_phase_ = 0.5f;
     picture_repeat_ = false;
+    // The final and cleanup passes sample the picture views directly, without a crop.
+    auto valid_picture = [&](const Image& image) {
+      const ActiveRect rect = ResolveRect(image);
+      return image.image && image.view && image.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+             (image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && image.image != output.image &&
+             image.width == PictureW() && image.height == PictureH() && !rect.x && !rect.y &&
+             rect.width == image.width && rect.height == image.height;
+    };
+    if (!output.image || !output.view || output.layout == VK_IMAGE_LAYOUT_UNDEFINED || output.format != output_format_ ||
+        output.image == previous.image || output.image == current.image || !valid_picture(picture_previous) || !valid_picture(picture_current)) {
+      InvalidatePyramidCache();
+      return Status::kInvalidArgument;
+    }
     if (!(phase > 0.0f && phase < 1.0f)) {
       InvalidatePyramidCache();
       return Status::kUnsupported;
@@ -254,6 +260,14 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (width < 64 || height < 64 || width > 16384 || height > 16384) {
       return Status::kInvalidArgument;
     }
+    // The shader uses one integer scale for both axes. RC7 halves odd
+    // picture extents by truncation, so the final row or column may be extra.
+    const uint32_t pw = requested_picture_.width, ph = requested_picture_.height;
+    if (pw || ph) {
+      const uint32_t scale = pw / width;
+      if (pw > 16384 || ph > 16384 || !scale || pw / scale != width || ph / scale != height)
+        return Status::kInvalidArgument;
+    }
     if (!capabilities_.shader_storage_image_extended_formats_enabled ||
         capabilities_.effective_api_version < VK_API_VERSION_1_3 || !capabilities_.synchronization2_enabled) {
       return Status::kUnsupported;
@@ -275,6 +289,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     DestroyWorking();
     width_ = width;
     height_ = height;
+    picture_w_ = pw;
+    picture_h_ = ph;
     input_format_ = input_format;
     output_format_ = output_format;
     input_caps_ = input_caps;
@@ -357,6 +373,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         current.height != previous.height || previous.format != input_format_ || current.format != input_format_ ||
         (previous.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0 || (current.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0 ||
         previous.layout == VK_IMAGE_LAYOUT_UNDEFINED || current.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      return Status::kInvalidArgument;
+    }
+    // Only Resize can change the allocated picture. A pending size must
+    // not affect flow-only calls, or let RecordPicture use a smaller output.
+    if (output_or_null && (requested_picture_.width != picture_w_ || requested_picture_.height != picture_h_ ||
+                           output_or_null->width != PictureW() || output_or_null->height != PictureH())) {
       return Status::kInvalidArgument;
     }
     const ActiveRect rect = ResolveRect(previous), current_rect = ResolveRect(current);
@@ -606,7 +628,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
       if (status != Status::kSuccess) return status;
     }
-    Status status = fallback_output_.Create(vulkan_, dispatch_, width_, height_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+    Status status = fallback_output_.Create(vulkan_, dispatch_, PictureW(), PictureH(), VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (status != Status::kSuccess) return status;
 
@@ -1223,10 +1245,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       VkImageBlit blit{};
       blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       blit.srcSubresource.layerCount = 1;
-      blit.srcOffsets[1] = {int32_t(width_), int32_t(height_), 1};
+      blit.srcOffsets[1] = {int32_t(PictureW()), int32_t(PictureH()), 1};
       blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       blit.dstSubresource.layerCount = 1;
-      blit.dstOffsets[1] = {int32_t(width_), int32_t(height_), 1};
+      blit.dstOffsets[1] = blit.srcOffsets[1];
       dispatch_.cmd_blit_image(cmd, fallback_output_.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
       ImageBarrier(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, output.layout, VK_PIPELINE_STAGE_2_BLIT_BIT,
@@ -1280,6 +1302,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   Backend backend_;
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7
+  VkExtent2D requested_picture_{};
   uint32_t picture_w_ = 0, picture_h_ = 0;  // the picture's size when it is not the flow's Reals' size (RC7)
   bool product_ = false;       // RC5 itself: the flow's grid and the loop's limit follow the resolution
   bool have_last_ = false;     // the flow images hold last pair's answer

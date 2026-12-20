@@ -5,6 +5,7 @@
 // ./check grid.rgba --grid && cmp frames.rgba grid.rgba  # force 2D cleanup
 // ./check --alloc
 // ./check source.bin --source  # exercise the internal DenseFlowSource picture path
+// ./check split.bin --split    # compare direct and blitted pictures above the motion resolution
 //
 // With synchronization validation enabled, look for SYNC-HAZARD on both
 // output streams. The source path writes packed A2B10G10R10 instead of RGBA8.
@@ -32,13 +33,14 @@ namespace {
 // Count only engine calls via its Vulkan dispatch resolver.
 uint64_t bytes;
 uint32_t fills;
+bool split = false;
 // Simulate a GPU with fewer linear-image features, and a direct 10-bit
 // target which supports storage but cannot be a blit destination.
 VKAPI_ATTR void VKAPI_CALL Formats(VkPhysicalDevice gpu, VkFormat format, VkFormatProperties* p) {
   vkGetPhysicalDeviceFormatProperties(gpu, format, p);
   p->linearTilingFeatures &= ~(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                                VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
-  if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+  if (!split && format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
     p->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_BLIT_DST_BIT;
 }
 VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice d, const VkMemoryAllocateInfo* m, const VkAllocationCallbacks* a,
@@ -83,14 +85,16 @@ int main(int argc, char** argv) {
   bool source = false, compat = false;
   for (int i = 2; i < argc; ++i) {
     if (!source && !std::strcmp(argv[i], "--source")) source = true;
+    else if (!split && !std::strcmp(argv[i], "--split")) split = true;
     else if (!grid && !std::strcmp(argv[i], "--grid")) grid = true;
     else if (!compat && !std::strcmp(argv[i], "--compat")) compat = true;
     else return 2;
   }
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source] [--grid]\n");
+  if (argc < 2 || (split && (source || !std::strcmp(argv[1], "--alloc")))) {
+    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source|--split] [--grid]\n");
     return 2;
   }
+  source = source || split;
   // Odd dimensions cover the partial tiles at both edges.
   constexpr uint32_t w = 641, h = 361;
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -177,7 +181,22 @@ int main(int argc, char** argv) {
     vkDestroyInstance(instance, nullptr);
     return 0;
   }
-  REQUIRE(resize(w, h) == zerofg::Status::kSuccess);
+  if (split) {
+    // No partial, smaller, nonuniform or oversized picture geometry.
+    for (VkExtent2D size : {VkExtent2D{w, 0}, {0, h}, {w / 4, h / 4}, {w, h / 2}, {w + 1, h}, {32768, 32768}}) {
+      dense->SetPictureSize(size.width, size.height);
+      REQUIRE(resize(w / 2, h / 2) == zerofg::Status::kInvalidArgument);
+    }
+    dense->SetPictureSize(w, h);
+    // The larger picture must fit too, even when the motion image fits.
+    for (auto test : {Limit::Image, Limit::Storage}) {
+      limit = test;
+      REQUIRE(resize(w / 2, h / 2) == zerofg::Status::kUnsupported);
+      REQUIRE(bytes == start);
+    }
+    limit = Limit::None;
+  }
+  REQUIRE(resize(split ? w / 2 : w, split ? h / 2 : h) == zerofg::Status::kSuccess);
   std::printf("%ux%u allocated bytes %llu\n", w, h, (unsigned long long)bytes);
 
   VkPhysicalDeviceMemoryProperties memory;
@@ -224,24 +243,29 @@ int main(int argc, char** argv) {
   void* mapped;
   REQUIRE(vkMapMemory(device, host, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
   auto data = static_cast<uint32_t*>(mapped);
-  zerofg::Image images[3]{};
-  VkDeviceMemory mem[3];
+  // Images 0..2 are the full pair and output. In split mode add 3..5 for
+  // the half-sized pair and output, then 6 for a full-size blit destination.
+  const int count = split ? 7 : 3;
+  zerofg::Image images[7]{};
+  VkDeviceMemory mem[7];
   VkBufferImageCopy copy{};
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   copy.imageExtent = {w, h, 1};
-  for (int k = 0; k < 3; ++k) {
+  for (int k = 0; k < count; ++k) {
     auto& im = images[k];
-    im.format = source && k == 2 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : format;
-    im.width = w;
-    im.height = h;
+    const bool half = k >= 3 && k < 6, output = k == 2 || k >= 5;
+    im.format = source && output ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : format;
+    im.width = half ? w / 2 : w;
+    im.height = half ? h / 2 : h;
     im.layout = VK_IMAGE_LAYOUT_GENERAL;
     im.sequence = k + 1;
     im.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
                VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (k == 6) im.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ic.imageType = VK_IMAGE_TYPE_2D;
     ic.format = im.format;
-    ic.extent = copy.imageExtent;
+    ic.extent = {im.width, im.height, 1};
     ic.arrayLayers = ic.mipLevels = 1;
     ic.samples = VK_SAMPLE_COUNT_1_BIT;
     ic.usage = im.usage;
@@ -263,7 +287,15 @@ int main(int argc, char** argv) {
     ib.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                          &ib);
-    if (k == 2) break;
+    if (output) continue;
+    if (half) {
+      VkBufferImageCopy motion = copy;
+      motion.bufferOffset = (k - 3) * w * h * 4;
+      motion.bufferRowLength = w;
+      motion.imageExtent = ic.extent;
+      vkCmdCopyBufferToImage(cmd, buffer, im.image, im.layout, 1, &motion);
+      continue;
+    }
     // Shift a tiled pattern by six pixels between the Reals.
     for (uint32_t y = 0; y < h; y++)
       for (uint32_t x = 0; x < w; x++) {
@@ -274,30 +306,53 @@ int main(int argc, char** argv) {
     vkCmdCopyBufferToImage(cmd, buffer, im.image, im.layout, 1, &copy);
   }
   barrier();
-  // Invalid metadata must be rejected before recording. The original
-  // optimal images below must still work on the same context.
-  auto rejected = [&](const zerofg::Image& a, const zerofg::Image& out) {
-    auto status = dense ? dense->RecordPicture(cmd, a, images[1], out)
-                        : fg->Interpolate(cmd, 0, a, images[1], 0.5f, out);
-    REQUIRE(status == zerofg::Status::kUnsupported);
-  };
-  auto a = images[0], target = images[2];
-  a.tiling = target.tiling = VK_IMAGE_TILING_LINEAR;
-  rejected(a, images[2]);
-  rejected(images[0], target);
-  if (dense) {
-    target = images[2];
-    target.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+  if (split) {
+    const auto invalid = zerofg::Status::kInvalidArgument;
+    REQUIRE(dense->RecordPicture(cmd, images[3], images[4], images[5]) == invalid);
+    REQUIRE(dense->RecordPictureFrom(cmd, images[3], images[4], images[0], images[4], images[2]) == invalid);
+    REQUIRE(dense->RecordPictureFrom(cmd, images[3], images[4], images[0], images[1], images[5]) == invalid);
+    auto cropped = images[0];
+    cropped.active_rect = {1, 0, w - 1, h};
+    REQUIRE(dense->RecordPictureFrom(cmd, images[3], images[4], cropped, images[1], images[2]) == invalid);
+    REQUIRE(dense->RecordPictureFrom(cmd, images[3], images[4], images[2], images[1], images[2]) == invalid);
+  } else {
+    // Invalid metadata must be rejected before recording. The original
+    // optimal images below must still work on the same context.
+    auto rejected = [&](const zerofg::Image& a, const zerofg::Image& out) {
+      auto status = dense ? dense->RecordPicture(cmd, a, images[1], out)
+                          : fg->Interpolate(cmd, 0, a, images[1], 0.5f, out);
+      REQUIRE(status == zerofg::Status::kUnsupported);
+    };
+    auto a = images[0], target = images[2];
+    a.tiling = target.tiling = VK_IMAGE_TILING_LINEAR;
+    rejected(a, images[2]);
     rejected(images[0], target);
+    if (dense) {
+      target = images[2];
+      target.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+      rejected(images[0], target);
+    }
   }
   for (int k = 0; k < 4; ++k) {
     fills = 0;
-    if (k == 3) {
+    if (k == 3 && !split) {
       images[0].sequence = 4;
       images[1].sequence = 5;
     }
     const float phase = k == 3 ? 0.5f : 0.25f * (1 + k);
-    if (dense) {
+    const auto& output = images[split && k == 3 ? 6 : 2];
+    if (split) {
+      if (k == 3) {
+        // Repeat the direct midpoint via the blit route. Clear the destination
+        // so an incomplete blit cannot leave an apparently correct border.
+        VkClearColorValue clear{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, output.image, output.layout, &clear, 1, &range);
+        barrier();
+      }
+      dense->SetPicturePhase(phase, k != 0);
+      REQUIRE(dense->RecordPictureFrom(cmd, images[3], images[4], images[0], images[1], output) == zerofg::Status::kSuccess);
+    } else if (dense) {
       dense->SetPicturePhase(phase, k == 1 || k == 2);
       REQUIRE(dense->RecordPicture(cmd, images[0], images[1], images[2]) == zerofg::Status::kSuccess);
     } else {
@@ -305,15 +360,22 @@ int main(int argc, char** argv) {
     }
     barrier();
     copy.bufferOffset = (k + 2) * w * h * 4;
-    vkCmdCopyImageToBuffer(cmd, images[2].image, images[2].layout, buffer, 1, &copy);
+    vkCmdCopyImageToBuffer(cmd, output.image, output.layout, buffer, 1, &copy);
     barrier();
     std::printf("frame %d fills %u\n", k, fills);
   }
   const auto picture_fills = fills;
   if (dense) {
     // A request for flow alone must not clear a picture's tile list.
+    if (split) {
+      // Changing the request cannot repurpose the live picture resources.
+      dense->SetPictureSize(0, 0);
+      REQUIRE(dense->RecordPicture(cmd, images[3], images[4], images[5]) == zerofg::Status::kInvalidArgument);
+      REQUIRE(dense->RecordPictureFrom(cmd, images[3], images[4], images[0], images[1], images[2]) == zerofg::Status::kInvalidArgument);
+    }
     fills = 0;
-    REQUIRE(dense->RecordFlow(cmd, images[0], images[1]) == zerofg::Status::kSuccess);
+    const auto* motion = images + (split ? 3 : 0);
+    REQUIRE(dense->RecordFlow(cmd, motion[0], motion[1]) == zerofg::Status::kSuccess);
     REQUIRE(fills == 0);
   }
   REQUIRE(indirect == (grid ? 0u : 4u));
@@ -323,16 +385,27 @@ int main(int argc, char** argv) {
   si.pCommandBuffers = &cmd;
   REQUIRE(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
   REQUIRE(vkQueueWaitIdle(queue) == VK_SUCCESS);
+  if (split) {
+    // Only a successful Resize makes the smaller picture usable again.
+    REQUIRE(vkResetCommandPool(device, pool, 0) == VK_SUCCESS);
+    REQUIRE(resize(w / 2, h / 2) == zerofg::Status::kSuccess);
+    REQUIRE(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    REQUIRE(dense->RecordPicture(cmd, images[3], images[4], images[5]) == zerofg::Status::kSuccess);
+    REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    REQUIRE(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+    REQUIRE(vkQueueWaitIdle(queue) == VK_SUCCESS);
+  }
   const auto* frames = data + w * h * 2;
   REQUIRE(std::memcmp(frames, frames + 2 * w * h, w * h * 4) != 0);
   auto* out = std::fopen(argv[1], "wb");
   REQUIRE(out && std::fwrite(frames, w * h * 4, 4, out) == 4);
   REQUIRE(std::fclose(out) == 0);
+  const bool midpoint_matches = !split || std::memcmp(frames + w * h, frames + 3 * w * h, w * h * 4) == 0;
   vkUnmapMemory(device, host);
   fg.reset();
   dense.reset();
   vkDestroyCommandPool(device, pool, nullptr);
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < count; ++i) {
     vkDestroyImageView(device, images[i].view, nullptr);
     vkDestroyImage(device, images[i].image, nullptr);
     vkFreeMemory(device, mem[i], nullptr);
@@ -342,4 +415,5 @@ int main(int argc, char** argv) {
   vkDestroyDevice(device, nullptr);
   vkDestroyInstance(instance, nullptr);
   REQUIRE(picture_fills == 1);
+  REQUIRE(midpoint_matches);
 }

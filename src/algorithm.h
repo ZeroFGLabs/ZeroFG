@@ -37,10 +37,13 @@ class DenseFlowSource {
   virtual ~DenseFlowSource() = default;
   virtual Status Resize(uint32_t width, uint32_t height, VkFormat input_format) = 0;
   virtual Status RecordFlow(VkCommandBuffer command_buffer, const Image& previous, const Image& current) = 0;
-  // The flow and the dense-flow middle picture.
+  // RecordPicture needs picture and motion inputs of the same size.
   virtual Status RecordPicture(VkCommandBuffer command_buffer, const Image& previous, const Image& current, const Image& output) = 0;
-  // The flow from `previous` and `current`, the picture's last steps from larger Reals into a larger image: their size, set before Resize.
+  // Set before Resize. The request persists until changed, with (0, 0) restoring the motion size.
+  // Both motion extents must equal the picture extents divided by one integer scale, rounded down.
+  // After a change, Resize before recording pictures. Flow alone keeps the last resized geometry.
   virtual void SetPictureSize(uint32_t width, uint32_t height) = 0;
+  // Estimate motion on previous/current and sample the two full picture views into a picture-sized output.
   virtual Status RecordPictureFrom(VkCommandBuffer command_buffer, const Image& previous, const Image& current, const Image& picture_previous, const Image& picture_current, const Image& output) = 0;
   // For the next RecordPicture / RecordPictureFrom only: the picture at `phase` instead of the middle, and with `repeat` the pair of the
   // last record again (its flow is kept; only the picture is recorded). Reset by that call.
