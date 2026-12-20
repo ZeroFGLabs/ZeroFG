@@ -90,9 +90,13 @@ function(zerofg_compile_shader_in subdir common output_name source_name symbol)
   endif()
   add_custom_command(
     OUTPUT "${_output}"
-    COMMAND "${Python3_EXECUTABLE}" "${_zerofg_shader_compiler}"
+    COMMAND "${CMAKE_COMMAND}" -E env
+            "ZEROFG_GLSLANG_VALIDATOR=${ZEROFG_GLSLANG_VALIDATOR}"
+            "ZEROFG_SPIRV_OPT=${ZEROFG_SPIRV_OPT}"
+            "${Python3_EXECUTABLE}" "${_zerofg_shader_compiler}"
             "${_dir}/${source_name}" "${_output}" "${symbol}" ${ARGN}
     DEPENDS "${_dir}/${source_name}" "${_dir}/${common}" "${_zerofg_shader_compiler}"
+            "${ZEROFG_GLSLANG_VALIDATOR}" "${ZEROFG_SPIRV_OPT}"
     VERBATIM
     COMMENT "Compiling ZeroFG shader ${output_name} for Vulkan 1.3")
   set(_zerofg_shader_headers ${_zerofg_shader_headers} "${_output}"
@@ -192,21 +196,32 @@ endif()
 if(ZEROFG_DF_EDGE_CAND STREQUAL "6")
   zerofg_compile_shader_in(df df_common.glsl df_alt df_alt.comp zerofg_df_alt_spv ${_zerofg_flow_out})
 endif()
-zerofg_compile_shader_in(df df_common.glsl df_final df_final.comp zerofg_df_final_spv -DZFG_DF_IMAGE_OUT=1 ${_zerofg_flow_out})
-zerofg_compile_shader_in(df df_common.glsl df_final_phase df_final.comp zerofg_df_final_phase_spv -DZFG_DF_IMAGE_OUT=1 -DZFG_PHASE=1 ${_zerofg_flow_out})
-zerofg_compile_shader_in(df df_common.glsl df_clean_t df_clean_t.comp zerofg_df_clean_t_spv -DZFG_DF_IMAGE_OUT=1)
-option(ZEROFG_DF_DIRECT_RGBA8 "ReallyZero: write storage-capable RGBA8 outputs directly (changes rounding)" OFF)
-if(ZEROFG_DF_DIRECT_RGBA8)
-  set(_rgba8 -DZFG_DF_IMAGE_OUT=1 -DZFG_DF_RGBA8=1)
-  zerofg_compile_shader_in(df df_common.glsl df_final_rgba8 df_final.comp zerofg_df_final_rgba8_spv ${_rgba8} ${_zerofg_flow_out})
-  zerofg_compile_shader_in(df df_common.glsl df_final_phase_rgba8 df_final.comp zerofg_df_final_phase_rgba8_spv ${_rgba8} -DZFG_PHASE=1 ${_zerofg_flow_out})
-  zerofg_compile_shader_in(df df_common.glsl df_clean_t_rgba8 df_clean_t.comp zerofg_df_clean_t_rgba8_spv ${_rgba8})
-endif()
+function(zerofg_compile_outputs suffix)
+  set(_format -DZFG_DF_IMAGE_OUT=1 ${ARGN})
+  zerofg_compile_shader_in(df df_common.glsl df_final${suffix} df_final.comp
+    zerofg_df_final${suffix}_spv ${_format} ${_zerofg_flow_out})
+  zerofg_compile_shader_in(df df_common.glsl df_final_phase${suffix} df_final.comp
+    zerofg_df_final_phase${suffix}_spv ${_format} -DZFG_PHASE=1 ${_zerofg_flow_out})
+  zerofg_compile_shader_in(df df_common.glsl df_clean_t${suffix} df_clean_t.comp
+    zerofg_df_clean_t${suffix}_spv ${_format})
+  set(_zerofg_shader_headers ${_zerofg_shader_headers} PARENT_SCOPE)
+endfunction()
+zerofg_compile_outputs("")
 zerofg_compile_shader_in(df df_common.glsl df_patch_q8 df_patch_q.comp zerofg_df_patch_q8_spv -DZFG_DF_LANES=8 ${_zerofg_prop})
 # The HUD layer (src/hud/hud_layer.cc), for hosts that give HUD planes: three self-contained passes around the engine.
 foreach(_hud occupancy prep compose)
   zerofg_compile_shader_in(hud hud_common.glsl hud_${_hud} hud_${_hud}.comp zerofg_hud_${_hud}_spv)
 endforeach()
+
+# Maintain both shipped formats, but only build the selected ones for the library.
+option(ZEROFG_DF_DIRECT_RGBA8 "ReallyZero: write storage-capable RGBA8 outputs directly (changes rounding)" OFF)
+set(_zerofg_library_headers ${_zerofg_shader_headers})
+if(ZEROFG_DF_DIRECT_RGBA8 OR NOT _zerofg_prebuilt)
+  zerofg_compile_outputs(_rgba8 -DZFG_DF_RGBA8=1)
+  if(ZEROFG_DF_DIRECT_RGBA8)
+    set(_zerofg_library_headers ${_zerofg_shader_headers})
+  endif()
+endif()
 
 if(NOT _zerofg_prebuilt)
   set_source_files_properties(${_zerofg_shader_headers} PROPERTIES GENERATED TRUE)
@@ -219,14 +234,9 @@ if(NOT _zerofg_prebuilt)
     DEPENDS ${_zerofg_shader_headers}
     COMMENT "Updating ZeroFG's shipped SPIR-V in shaders/prebuilt/rc3"
     VERBATIM)
-  set(_zerofg_check_commands)
-  foreach(_header IN LISTS _zerofg_shader_headers)
-    get_filename_component(_name "${_header}" NAME)
-    list(APPEND _zerofg_check_commands COMMAND "${CMAKE_COMMAND}" -E compare_files
-         "${_header}" "${_zerofg_shader_prebuilt_dir}/${_name}")
-  endforeach()
   add_custom_target(zerofg_check_prebuilt_shaders
-    ${_zerofg_check_commands}
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_prebuilt_shaders.py"
+            "${_zerofg_shader_prebuilt_dir}" ${_zerofg_shader_headers}
     DEPENDS ${_zerofg_shader_headers}
     COMMENT "Checking ZeroFG's shipped SPIR-V against the shader sources"
     VERBATIM)
@@ -236,7 +246,7 @@ add_library(zerofg STATIC
   src/zerofg.cc
   src/df/df_context.cc
   src/hud/hud_layer.cc
-  ${_zerofg_shader_headers}
+  ${_zerofg_library_headers}
 )
 add_library(zerofg::zerofg ALIAS zerofg)
 if(ZEROFG_DF_DIRECT_RGBA8)

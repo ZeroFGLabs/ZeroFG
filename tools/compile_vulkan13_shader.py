@@ -8,7 +8,10 @@ import subprocess
 import sys
 
 
-def find_tool(name):
+def find_tool(name, override):
+    configured = os.environ.get(override)
+    if configured:
+        return configured
     executable = name + (".exe" if os.name == "nt" else "")
     sdk = os.environ.get("VULKAN_SDK")
     if sdk:
@@ -34,7 +37,7 @@ def main():
     temporary = output + ".unoptimized.spv"
     optimized = output + ".spv"
     try:
-        command = [find_tool("glslangValidator"), source, "-V",
+        command = [find_tool("glslangValidator", "ZEROFG_GLSLANG_VALIDATOR"), source, "-V",
                    "--target-env", "vulkan1.3", "-S", "comp",
                    "-o", temporary]
         command.extend(defines)
@@ -43,7 +46,7 @@ def main():
         if result.returncode:
             sys.stderr.write(result.stdout)
             return result.returncode
-        result = subprocess.run([find_tool("spirv-opt"), "-O", temporary,
+        result = subprocess.run([find_tool("spirv-opt", "ZEROFG_SPIRV_OPT"), "-O", temporary,
                                  "-o", optimized], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
         if result.returncode:
