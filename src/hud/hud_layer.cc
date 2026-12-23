@@ -114,7 +114,9 @@ class HudLayer::Impl {
       return Status::kUnsupported;
     }
     const VkFormatFeatureFlags work = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-    if (!HasOptimalFeatures(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !HasOptimalFeatures(kWorldFormat, work)) {
+    dispatch_.get_physical_device_format_properties(vulkan_.physical_device, kWorldFormat, &world_caps_);
+    if (!HasOptimalFeatures(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ||
+        (world_caps_.optimalTilingFeatures & work) != work) {
       return Status::kUnsupported;
     }
     width_ = width;
@@ -127,6 +129,11 @@ class HudLayer::Impl {
     }
     const VkDeviceSize tiles = VkDeviceSize(Groups(width, kTile)) * Groups(height, kTile);
     if (status == Status::kSuccess) {
+      // In the worst case every tile needs the HUD put back. An indirect
+      // dispatch in one row would exceed the device limit on large pictures.
+      VkPhysicalDeviceProperties props{};
+      dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
+      grid_compose_ = tiles > props.limits.maxComputeWorkGroupCount[0];
       status = tiles_.Create(vulkan_, dispatch_, 16 + tiles * 4,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     }
@@ -146,26 +153,31 @@ class HudLayer::Impl {
                 const Interpolator::HudPlanes& current_hud, const Image& output, bool repeat, const Generate& generate) {
     if (!ready_ || cmd == VK_NULL_HANDLE) return Status::kUnsupported;
     const ActiveRect rect = ResolveRect(previous), rect_b = ResolveRect(current);
-    const auto usable = [](const Image& image) {
-      return image.image != VK_NULL_HANDLE && image.view != VK_NULL_HANDLE && image.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
-             (image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
-    };
-    const auto plane_fits = [&](const Image& image) {
+    // Check the physical extent before subtracting. A too-small plane
+    // must select plain interpolation before any HUD work is recorded.
+    const auto fits = [&](const Image& image) {
       const ActiveRect r = ResolveRect(image);
-      return usable(image) && r.width == width_ && r.height == height_ && r.x <= image.width - r.width && r.y <= image.height - r.height;
+      return image.image != VK_NULL_HANDLE && image.image != output.image && image.view != VK_NULL_HANDLE &&
+             image.layout != VK_IMAGE_LAYOUT_UNDEFINED && (image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+             IsColorBlitTarget(image.format) && r.width == width_ && r.height == height_ &&
+             image.width >= r.width && image.height >= r.height &&
+             r.x <= image.width - r.width && r.y <= image.height - r.height;
     };
-    if (!usable(previous) || !usable(current) || !plane_fits(previous_hud.p) || !plane_fits(previous_hud.w) || !plane_fits(current_hud.p) ||
-        !plane_fits(current_hud.w) || previous.format != input_format_ || current.format != input_format_ || rect.width != width_ ||
-        rect.height != height_ || rect_b.x != rect.x || rect_b.y != rect.y || rect_b.width != rect.width || rect_b.height != rect.height ||
+    if (!fits(previous) || !fits(current) || !fits(previous_hud.p) || !fits(previous_hud.w) ||
+        !fits(current_hud.p) || !fits(current_hud.w) || previous.format != input_format_ ||
+        current.format != input_format_ || rect_b.x != rect.x || rect_b.y != rect.y ||
         output.image == VK_NULL_HANDLE || output.view == VK_NULL_HANDLE || output.width != width_ || output.height != height_ ||
         output.format != kWorldFormat || output.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
       return Status::kUnsupported;
     }
     // The compose pass writes the output in place: it needs storage. An output without it gets the engine's picture in an internal image,
     // composed there and blitted (the engine's own fallback needs TRANSFER_DST on the output just the same).
-    const bool in_place = (output.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+    if (output.tiling != VK_IMAGE_TILING_OPTIMAL && output.tiling != VK_IMAGE_TILING_LINEAR) return Status::kUnsupported;
+    const auto flags = output.tiling == VK_IMAGE_TILING_LINEAR ? world_caps_.linearTilingFeatures : world_caps_.optimalTilingFeatures;
+    const bool in_place = (output.usage & VK_IMAGE_USAGE_STORAGE_BIT) && (flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
     if (!in_place) {
-      if ((output.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) return Status::kUnsupported;
+      if (!(output.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !(flags & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
+          !(world_caps_.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return Status::kUnsupported;
       if (picture_.image() == VK_NULL_HANDLE &&
           picture_.Create(vulkan_, dispatch_, width_, height_, kWorldFormat,
                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != Status::kSuccess) {
@@ -323,7 +335,10 @@ class HudLayer::Impl {
       dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
       dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[slot_], 0, nullptr);
       dispatch_.cmd_push_constants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-      dispatch_indirect_(cmd, tiles_.buffer(), 0);
+      if (grid_compose_)
+        dispatch_.cmd_dispatch(cmd, Groups(width_, kTile), Groups(height_, kTile), 1);
+      else
+        dispatch_indirect_(cmd, tiles_.buffer(), 0);
     }
     if (in_place) {
       ImageBarrier(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, output.layout, kCompute, VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -518,6 +533,7 @@ class HudLayer::Impl {
   std::array<OwnedImage, 2> world_;
   OwnedBuffer tiles_, occupancy_;
   std::array<OwnedBuffer, 2> listed_;  // listed_[i]: the tiles where world_[i] differs from its Real
+  bool grid_compose_ = false;
   bool has_b_ = false;                 // world_[b_index_] holds the picture of the Real b_identity_ names
   uint32_t b_index_ = 0;
   RealIdentity b_identity_;
@@ -527,6 +543,7 @@ class HudLayer::Impl {
   HudPush pair_push_{};
   uint32_t pair_ia_ = 0, pair_ib_ = 1;
   uint32_t width_ = 0, height_ = 0;
+  VkFormatProperties world_caps_{};
   VkFormat input_format_ = VK_FORMAT_UNDEFINED;
   bool ready_ = false;
 };

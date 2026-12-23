@@ -37,10 +37,16 @@ vec3 halo_fill(ivec2 p, int W, int H, vec2 v) {
 void main() {
   int W = pc.a.x, H = pc.a.y;
   ivec2 base = ivec2(gl_WorkGroupID.xy) * int(TL);
-  // Listed: DF_OPTS 1.
+  // List in one indirect row (1), or a full grid if a row may exceed
+  // maxComputeWorkGroupCount[0] (2). The early return is workgroup uniform.
   if (DF_OPTS != 0) {
     int tw = (W + int(TL) - 1) / int(TL), th = (H + int(TL) - 1) / int(TL);
-    uint entry = c_words[uint(tw * th) + gl_WorkGroupID.x];
+    uint index = gl_WorkGroupID.x;
+    if (DF_OPTS == 2) {
+      index += gl_WorkGroupID.y * uint(tw);
+      if (index >= c_args.x) return;
+    }
+    uint entry = c_words[uint(tw * th) + index];
     base = ivec2(entry & 0xffffu, entry >> 16) * int(TL);
   }
   uint li = gl_LocalInvocationIndex;
@@ -68,7 +74,7 @@ void main() {
     // The product's listed cleanup follows final_opts 2048: that pass already
     // stored this exact decoded RGB10 word with alpha 1. Both group barriers
     // are complete, so a zero blend needs no second image store.
-    if ((DF_PRODUCT_OPTS & 8) != 0 && DF_OPTS == 1 && pc.a.z == 1 && r == 0.0) return;
+    if ((DF_PRODUCT_OPTS & 8) != 0 && DF_OPTS != 0 && pc.a.z == 1 && r == 0.0) return;
 #endif
     if (r > 0.0) {
       // pc.a.z = 1: the 5 x 5 box; 2: the Real B where it stands (the RC3 way to fail: one sharp picture, never two); 3: half of each.

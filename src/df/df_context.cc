@@ -147,7 +147,17 @@ constexpr uint32_t kCutLevelWidth = 128;
 #endif
 constexpr int kProductOpts = (31 | 32 | 64 | 128 | 256 | 512) & ~(ZFG_DF_PRODUCT_DROP);  // RZ+ (2026-11-20): 32 the camera start, 64 the HUD hold, 128 the cut over the lit points; 1.2.1: 256 the flow guided by colour (shaders/df/df_common.glsl), 512 the Advanced VTF Filter (Vector Trail Fill): the halo disguised as the background's motion (shaders/df/df_halo.comp, df_clean_t.comp)
 
-uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
+constexpr uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
+
+// df_common.glsl unpacks two 12-bit counts and a signed high byte.
+// A 4096th cell decodes as zero and a scale of 128 becomes negative.
+// Retain the per-pixel hold whenever the cell blend cannot be encoded.
+constexpr bool HudCellsFit(uint32_t w, uint32_t h, uint32_t scale = 1) {
+  return Groups(w, 4) <= 0xfff && Groups(h, 4) <= 0xfff && scale > 0 && scale <= 0x7f;
+}
+static_assert(HudCellsFit(64, 64, 127) && !HudCellsFit(64, 64, 128));
+static_assert(HudCellsFit(16380, 16380));
+static_assert(!HudCellsFit(16381, 64) && !HudCellsFit(64, 16381));
 
 ActiveRect ResolveRect(const Image& image) {
   if (image.active_rect.width == 0 || image.active_rect.height == 0) {
@@ -177,7 +187,7 @@ static_assert(sizeof(Push) == 64);
 
 struct Level {
   uint32_t w = 0, h = 0, nx = 1, ny = 1;
-  int32_t pyr_a = 0, pyr_b = 0, flow0 = 0, flow1 = 0;
+  int32_t flow0 = 0, flow1 = 0;
 };
 
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
@@ -210,20 +220,26 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   void ForgetStart() override { have_last_ = false; }
   void SetPairRepeat(bool repeat) override { pair_repeat_ = repeat; }
   void SetPictureSize(uint32_t width, uint32_t height) override {
-    picture_w_ = width;
-    picture_h_ = height;
+    requested_picture_ = {width, height};
   }
   Status RecordPictureFrom(VkCommandBuffer command_buffer, const Image& previous, const Image& current, const Image& picture_previous, const Image& picture_current, const Image& output) override {
-    if (output.image == VK_NULL_HANDLE || output.view == VK_NULL_HANDLE || output.width != PictureW() || output.height != PictureH() || output.format != output_format_ ||
-        output.layout == VK_IMAGE_LAYOUT_UNDEFINED || picture_previous.view == VK_NULL_HANDLE || picture_current.view == VK_NULL_HANDLE ||
-        picture_previous.layout == VK_IMAGE_LAYOUT_UNDEFINED || picture_current.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-      InvalidatePyramidCache();
-      return Status::kInvalidArgument;
-    }
     const float phase = picture_phase_;
     const bool repeat = picture_repeat_;
     picture_phase_ = 0.5f;
     picture_repeat_ = false;
+    // The final and cleanup passes sample the picture views directly, without a crop.
+    auto valid_picture = [&](const Image& image) {
+      const ActiveRect rect = ResolveRect(image);
+      return image.image && image.view && image.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+             (image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && image.image != output.image &&
+             image.width == PictureW() && image.height == PictureH() && !rect.x && !rect.y &&
+             rect.width == image.width && rect.height == image.height;
+    };
+    if (!output.image || !output.view || output.layout == VK_IMAGE_LAYOUT_UNDEFINED || output.format != output_format_ ||
+        output.image == previous.image || output.image == current.image || !valid_picture(picture_previous) || !valid_picture(picture_current)) {
+      InvalidatePyramidCache();
+      return Status::kInvalidArgument;
+    }
     if (!(phase > 0.0f && phase < 1.0f)) {
       InvalidatePyramidCache();
       return Status::kUnsupported;
@@ -246,32 +262,45 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (width < 64 || height < 64 || width > 16384 || height > 16384) {
       return Status::kInvalidArgument;
     }
+    // The shader uses one integer scale for both axes. RC7 halves odd
+    // picture extents by truncation, so the final row or column may be extra.
+    const uint32_t pw = requested_picture_.width, ph = requested_picture_.height;
+    if (pw || ph) {
+      const uint32_t scale = pw / width;
+      if (pw > 16384 || ph > 16384 || !scale || pw / scale != width || ph / scale != height)
+        return Status::kInvalidArgument;
+    }
     if (!capabilities_.shader_storage_image_extended_formats_enabled ||
         capabilities_.effective_api_version < VK_API_VERSION_1_3 || !capabilities_.synchronization2_enabled) {
       return Status::kUnsupported;
     }
-    const VkFormatFeatureFlags work = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    if (!HasOptimalFeatures(input_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
+    const auto input_caps = FormatProperties(input_format);
+    const VkFormatFeatureFlags work = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | kSample;
+    if ((input_caps.optimalTilingFeatures & kSample) != kSample ||
         !HasOptimalFeatures(VK_FORMAT_R16_SFLOAT, work) || !HasOptimalFeatures(VK_FORMAT_R16G16B16A16_SFLOAT, work) ||
         !HasOptimalFeatures(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
       return Status::kUnsupported;
     }
     const bool direct = output_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    if (!direct && !HasOptimalFeatures(output_format, VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+    if (!IsColorBlitTarget(output_format)) return Status::kUnsupported;
+    const auto output_caps = FormatProperties(output_format);
+    if (!direct && !(output_caps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
       return Status::kUnsupported;
     }
 
     DestroyWorking();
     width_ = width;
     height_ = height;
+    picture_w_ = pw;
+    picture_h_ = ph;
     input_format_ = input_format;
     output_format_ = output_format;
+    input_caps_ = input_caps;
+    output_caps_ = output_caps;
     direct_output_ = direct;
 #ifdef ZFG_DF_DIRECT_RGBA8
     // Resize still requires the blit route. Different pictures can have different usage flags.
-    if (output_format == VK_FORMAT_R8G8B8A8_UNORM && HasOptimalFeatures(output_format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
-      direct_output_ = true;
+    if (output_format == VK_FORMAT_R8G8B8A8_UNORM) direct_output_ = true;
 #endif
     const uint32_t needed = VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     use_subgroup_ = backend_ != Backend::kCompat && capabilities_.subgroup_size >= 64 &&
@@ -284,8 +313,23 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
                 (capabilities_.subgroup_supported_operations & shuffle) == shuffle &&
                 (capabilities_.subgroup_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
     PlanLevels();
+    // Level zero is a stand-in. Explicit DenseFlowSource levels have to
+    // refer to a solved level in this particular pyramid.
+    if (finest_ == 0 || finest_ >= levels_.size()) return Status::kInvalidArgument;
+    VkPhysicalDeviceProperties props{};
+    dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
+    const uint32_t max_size = props.limits.maxImageDimension2D;
+    if (width_ > max_size || height_ > max_size || PictureW() > max_size || PictureH() > max_size)
+      return Status::kUnsupported;
+    const uint32_t max_x = props.limits.maxComputeWorkGroupCount[0];
+    // A quad workgroup handles eight patches in a flat dispatch. The
+    // subgroup and workgroup variants use X and Y separately.
+    if (Groups(max_patches_, 8) > max_x) use_quad_ = false;
+    // The cleanup list can contain every 16x16 tile. Check the worst case
+    // before recording an indirect command whose count comes from the GPU.
+    grid_cleanup_ = Groups(PictureW(), 16) * Groups(PictureH(), 16) > max_x;
 
-    Status status = CreateWorkingResources();
+    Status status = CreateWorkingResources(props.limits.maxStorageBufferRange);
     if (status == Status::kSuccess) status = CreatePasses();
     if (status != Status::kSuccess) {
       DestroyWorking();
@@ -333,11 +377,21 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         previous.layout == VK_IMAGE_LAYOUT_UNDEFINED || current.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
       return Status::kInvalidArgument;
     }
+    // Only Resize can change the allocated picture. A pending size must
+    // not affect flow-only calls, or let RecordPicture use a smaller output.
+    if (output_or_null && (requested_picture_.width != picture_w_ || requested_picture_.height != picture_h_ ||
+                           output_or_null->width != PictureW() || output_or_null->height != PictureH())) {
+      return Status::kInvalidArgument;
+    }
     const ActiveRect rect = ResolveRect(previous), current_rect = ResolveRect(current);
     if (rect.width != width_ || rect.height != height_ || current_rect.x != rect.x || current_rect.y != rect.y ||
         current_rect.width != rect.width || current_rect.height != rect.height || rect.x > previous.width ||
         rect.y > previous.height || rect.width > previous.width - rect.x || rect.height > previous.height - rect.y) {
       return Status::kInvalidArgument;
+    }
+    if (!CanSample(previous) || !CanSample(current) ||
+        (picture_a && !CanSample(*picture_a)) || (picture_b && !CanSample(*picture_b))) {
+      return Status::kUnsupported;
     }
     // A physical image larger than the picture, or a picture that does not start at (0, 0), is cropped into a tight copy first (the
     // texture reads clamp to the image, not to the rectangle).
@@ -347,9 +401,17 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Status status = EnsureCropImages();
       if (status != Status::kSuccess) return status;
     }
-    const bool write_direct = output_or_null && direct_output_ && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
-    if (output_or_null && !write_direct && (output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
-      return Status::kInvalidArgument;
+    bool write_direct = false;
+    if (output_or_null) {
+      const auto flags = Features(output_caps_, output_or_null->tiling);
+      const bool storage = direct_output_ && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+      write_direct = storage && (flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+      if (!write_direct) {
+        if (!(output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+          return storage ? Status::kUnsupported : Status::kInvalidArgument;
+        // Even a direct-capable format can arrive without storage usage.
+        if (!(flags & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return Status::kUnsupported;
+      }
     }
 
     phase_ = phase;
@@ -432,8 +494,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int ProductOpts() const { return product_ ? (HudRule() && kHudReplace ? kProductOpts & ~64 : kProductOpts) : 0; }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0); }
+  int CleanOpts() const { return grid_cleanup_ ? 2 : 1; }
   bool Phased() const { return std::abs(phase_ - 0.5f) > 0.0001f; }
-  bool HudRule() const { return product_ && kHudRule; }
+  bool PerPixelHud() const { return (ProductOpts() & 64) != 0; }
+  bool HudRule() const { return product_ && kHudRule && width_ && HudCellsFit(width_, height_, PictureW() / width_); }
   // The rule's cells lie on the flow's Reals (the search reads them); the apply maps the picture onto them.
   uint32_t RuleCellsW() const { return Groups(width_, 4); }
   uint32_t RuleCellsH() const { return Groups(height_, 4); }
@@ -464,10 +528,26 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   // ---- capabilities ------------------------------------------------------------------------------------------------------------------------
-  bool HasOptimalFeatures(VkFormat format, VkFormatFeatureFlags features) const {
+  static constexpr VkFormatFeatureFlags kSample =
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+  VkFormatProperties FormatProperties(VkFormat format) const {
     VkFormatProperties properties{};
-    dispatch_.get_physical_device_format_properties(vulkan_.physical_device, format, &properties);
-    return (properties.optimalTilingFeatures & features) == features;
+    if (format != VK_FORMAT_UNDEFINED)
+      dispatch_.get_physical_device_format_properties(vulkan_.physical_device, format, &properties);
+    return properties;
+  }
+  static VkFormatFeatureFlags Features(const VkFormatProperties& props, VkImageTiling tiling) {
+    if (tiling == VK_IMAGE_TILING_OPTIMAL) return props.optimalTilingFeatures;
+    if (tiling == VK_IMAGE_TILING_LINEAR) return props.linearTilingFeatures;
+    return 0;  // A DRM modifier requires its own format query.
+  }
+  bool CanSample(const Image& image) const {
+    // RecordPictureFrom can supply larger Reals in a different format.
+    const auto caps = image.format == input_format_ ? input_caps_ : FormatProperties(image.format);
+    return (Features(caps, image.tiling) & kSample) == kSample;
+  }
+  bool HasOptimalFeatures(VkFormat format, VkFormatFeatureFlags features) const {
+    return (FormatProperties(format).optimalTilingFeatures & features) == features;
   }
 
   // ---- geometry ----------------------------------------------------------------------------------------------------------------------------
@@ -491,13 +571,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       while (finest_ < 3 && (width_ >> finest_) > kFlowMaxWidth) ++finest_;
       finest_ = std::min<uint32_t>(finest_, uint32_t(levels_.size()) - 1);
     }
-    int32_t pyr = 0, flow = 0;
+    int32_t flow = 0;
     max_patches_ = 1;
     for (size_t i = 1; i < levels_.size(); ++i) {
       Level& l = levels_[i];
-      l.pyr_a = pyr;
-      l.pyr_b = pyr + int32_t(l.w * l.h);
-      pyr += int32_t(2 * l.w * l.h);
       l.nx = l.w >= uint32_t(kPatch) ? (l.w - kPatch + kStride - 1) / kStride + 1 : 1;
       l.ny = l.h >= uint32_t(kPatch) ? (l.h - kPatch + kStride - 1) / kStride + 1 : 1;
       if (i >= finest_) {
@@ -507,12 +584,37 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         max_patches_ = std::max(max_patches_, l.nx * l.ny);
       }
     }
-    pyramid_floats_ = uint32_t(pyr);
     flow_vectors_ = uint32_t(flow);
   }
 
   // ---- resources ---------------------------------------------------------------------------------------------------------------------------
-  Status CreateWorkingResources() {
+  Status CreateWorkingResources(VkDeviceSize max_range) {
+    // Each buffer is bound in full (VK_WHOLE_SIZE). Plan the allocation
+    // and check the descriptor ranges before creating even the pyramid.
+    struct BufferPlan {
+      OwnedBuffer* buffer;
+      VkDeviceSize size;
+      VkBufferUsageFlags extra = 0;
+    };
+    const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
+    const VkDeviceSize blocks = VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4);
+    const BufferPlan buffers[] = {
+        {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
+        {&patch_flow_, VkDeviceSize(max_patches_) * 16},
+        {&middle_, pixels * 4},
+        {&dummy_, 256},
+        {&clean_, kHeaderBytes + 2 * TileFlagBytes(), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT},
+        {&halo_, (ProductOpts() & 512) != 0 ? blocks * 3 * 4 : 4},
+#ifdef ZFG_DF_ALT_PASS
+        {&alt_, VkDeviceSize(levels_[finest_].w) * levels_[finest_].h * 4 * 4},
+#endif
+        {&hud_runs_, PerPixelHud() ? pixels * 4 : 0},
+        {&rule_cells_, HudRule() ? (VkDeviceSize(RuleCellsW()) * RuleCellsH() * 3 + 8) * 4 : 4},
+    };
+    for (const auto& plan : buffers) {
+      if (plan.size > max_range) return Status::kUnsupported;
+    }
+
     const VkImageUsageFlags work = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     for (size_t l = 0; l < levels_.size(); ++l) {
       // Level 0 is a 1 x 1 stand-in: level 1's pass binds it as its finer level but reads the Reals.
@@ -528,38 +630,16 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
       if (status != Status::kSuccess) return status;
     }
-    Status status = fallback_output_.Create(vulkan_, dispatch_, width_, height_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+    Status status = fallback_output_.Create(vulkan_, dispatch_, PictureW(), PictureH(), VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (status != Status::kSuccess) return status;
 
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
-    const std::array<std::pair<OwnedBuffer*, VkDeviceSize>, 5> buffers = {{
-        {&pyramid_, VkDeviceSize(std::max(1u, pyramid_floats_)) * 4},
-        {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
-        {&patch_flow_, VkDeviceSize(max_patches_) * 16},
-        {&middle_, pixels * 4},
-        {&dummy_, 256},  // the bindings the Eco form never reads (the laboratory's buffer forms)
-    }};
-    for (const auto& [buffer, size] : buffers) {
-      status = buffer->Create(vulkan_, dispatch_, size, storage);
+    for (const auto& plan : buffers) {
+      if (plan.size == 0) continue;  // Optional per-pixel HUD hold.
+      status = plan.buffer->Create(vulkan_, dispatch_, plan.size, storage | plan.extra);
       if (status != Status::kSuccess) return status;
     }
-    status = clean_.Create(vulkan_, dispatch_, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 2 * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-    if (status != Status::kSuccess) return status;
-    // 1.2.1: the halo disguise's decision per 4 x 4 block (v, applies), from df_halo to the cleanup.
-    status = halo_.Create(vulkan_, dispatch_, (ProductOpts() & 512) != 0 ? VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4) * 3 * 4 : 4, storage);
-    if (status != Status::kSuccess) return status;
-#ifdef ZFG_DF_ALT_PASS
-    status = alt_.Create(vulkan_, dispatch_, VkDeviceSize(levels_[finest_].w) * levels_[finest_].h * 4 * 4, storage);
-    if (status != Status::kSuccess) return status;
-#endif
-    // RZ+ HUD hold: one run of pairs per picture pixel, zeroed on the first record.
-    status = hud_runs_.Create(vulkan_, dispatch_, product_ ? pixels * 4 : 4, storage);
-    if (status != Status::kSuccess) return status;
-    // RZ+ HUD rule: per 4 x 4 cell its run of agreeing pairs and its weight (df_hudrule.comp), zeroed with the hold's runs.
-    status = rule_cells_.Create(vulkan_, dispatch_, HudRule() ? (VkDeviceSize(RuleCellsW()) * RuleCellsH() * 3 + 8) * 4 : 4, storage);
-    if (status != Status::kSuccess) return status;
     hud_runs_zeroed_ = rule_cells_zeroed_ = false;
     rule_pair_ = 0;
 
@@ -617,7 +697,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 #ifdef ZFG_DF_DIRECT_RGBA8
     if (write_direct && output_format_ == VK_FORMAT_R8G8B8A8_UNORM) {
       if ((product_ || kBaseClean) && !rgba8_clean_ &&
-          !CreatePipeline(P(Stage::kClean).layout, zerofg_df_clean_t_rgba8_spv, sizeof(zerofg_df_clean_t_rgba8_spv), 0, 1, &rgba8_clean_))
+          !CreatePipeline(P(Stage::kClean).layout, zerofg_df_clean_t_rgba8_spv, sizeof(zerofg_df_clean_t_rgba8_spv), 0, CleanOpts(), &rgba8_clean_))
         return false;
       if (Phased())
         return rgba8_phase_ || CreatePipeline(final_pass.layout, zerofg_df_final_phase_rgba8_spv, sizeof(zerofg_df_final_phase_rgba8_spv), 0, FinalOpts(), &rgba8_phase_);
@@ -717,7 +797,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, ZFG_DF_DENSE_K) &&
         MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, ZFG_DF_DENSE_K) &&
         MakePass(&passes_[uint32_t(Stage::kFinal)], zerofg_df_final_spv, sizeof(zerofg_df_final_spv), DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
-        MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, 1) &&
+        MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, CleanOpts()) &&
         MakePass(&passes_[uint32_t(Stage::kCList)], zerofg_df_clist_spv, sizeof(zerofg_df_clist_spv), DfBindings(false, true), 64, 1) &&
         MakePass(&passes_[uint32_t(Stage::kCut)], zerofg_df_cut_spv, sizeof(zerofg_df_cut_spv), DfBindings(false, true), 64, sets) &&
         MakePass(&passes_[uint32_t(Stage::kCam)], zerofg_df_cam_spv, sizeof(zerofg_df_cam_spv), DfBindings(false, true), 64, sets) &&
@@ -777,8 +857,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     for (Stage stage : {Stage::kDown, Stage::kDownB, Stage::kUp, Stage::kPatch, Stage::kPatch1, Stage::kDense, Stage::kDense1, Stage::kFinal, Stage::kClean, Stage::kCList, Stage::kCut, Stage::kCam, Stage::kHalo, Stage::kAlt}) {
       const uint32_t per_copy = P(stage).stride ? P(stage).stride : uint32_t(P(stage).sets.size());
       for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) {
-        for (uint32_t binding : {0u, 4u, 5u, 6u, 7u, 8u}) BindBuffer(stage, set, binding, dummy_);
-        BindBuffer(stage, set, 1, pyramid_);
+        // Binding 1 is the legacy FP32 pyramid. Down uses textures (pc.c.x = 1 or 2)
+        // and never writes the legacy copy (opts 0 or 2). FinalOpts also selects textures.
+        for (uint32_t binding : {0u, 1u, 4u, 5u, 6u, 7u, 8u}) BindBuffer(stage, set, binding, dummy_);
         BindBuffer(stage, set, 2, flow_);
         BindBuffer(stage, set, 3, patch_flow_);
         BindBuffer(stage, set, 19, middle_);
@@ -814,7 +895,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     for (Stage stage : {Stage::kCut, Stage::kCam, Stage::kPatch, Stage::kPatch1})
       for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 25, clean_);
     // RZ+ HUD hold: each pixel's run of pairs (shaders/df/df_final.comp, acc[]); the dummy elsewhere.
-    if (product_)
+    if (PerPixelHud())
       for (uint32_t set = 0; set < uint32_t(P(Stage::kFinal).sets.size()); ++set) BindBuffer(Stage::kFinal, set, 5, hud_runs_);
     // The HUD rule's cells are made by the pyramid's first level (df_down.comp) into binding 7.
     if (HudRule())
@@ -900,14 +981,20 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     }
   }
 
+  // CleanBuf has a 16-word header followed by one flag per tile, then the list.
+  static constexpr VkDeviceSize kHeaderBytes = 16 * sizeof(uint32_t);
+  VkDeviceSize TileFlagBytes() const {
+    return VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * sizeof(uint32_t);
+  }
+
   // The flow unless this is another phase of the pair just recorded, then the picture (RC6: only the flow).
   void RecordFrame(VkCommandBuffer cmd, const Image* output_or_null, bool write_direct, bool flow) {
-    if (flow) RecordFlowPart(cmd);
+    if (flow) RecordFlowPart(cmd, output_or_null != nullptr);
     if (output_or_null) RecordPicturePart(cmd, *output_or_null, write_direct, flow);
   }
 
   // The pyramid and the flow: once per pair.
-  void RecordFlowPart(VkCommandBuffer cmd) {
+  void RecordFlowPart(VkCommandBuffer cmd, bool picture) {
     const VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     // Normally every internal image is rewritten. On a cache hit, A is the exact
     // former B and stays GENERAL; only the other pyramid bank is discarded.
@@ -941,8 +1028,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Level& c = levels_[l];
       const Level& f = levels_[l - 1];
       Push q;
-      q.a[0] = int32_t(c.w); q.a[1] = int32_t(c.h); q.a[2] = c.pyr_a; q.a[3] = c.pyr_b;
-      q.b[0] = int32_t(f.w); q.b[1] = int32_t(f.h); q.b[2] = f.pyr_a; q.b[3] = f.pyr_b;
+      q.a[0] = int32_t(c.w); q.a[1] = int32_t(c.h);
+      q.b[0] = int32_t(f.w); q.b[1] = int32_t(f.h);
       q.c[0] = l == 1 ? 2 : 1;
       if (l == 1 && HudRule() && rule_pair_ % kHudEvery == 0)   // the HUD rule's cells (df_down.comp)
         q.c[1] = int32_t(RuleCellsW() | (RuleCellsH() << 16) | (kHudEvery << 28));
@@ -952,11 +1039,18 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (HudRule()) ++rule_pair_;
     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
     const int top = int(levels_.size()) - 1;
-    // RZ+: the camera's shift on the coarsest level (shaders/df/df_cam.comp), one group per candidate shift, into c_pad[0] of the cleanup
-    // buffer, which the picture part zeroes only after the search has read it.
-    if (product_) {
-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64, 0);
+    // The patch search binds the camera header even in a DenseFlowSource
+    // picture without camera estimation. Clear before that compute read,
+    // never after it. A flow-only request needs no picture cleanup.
+    if (product_ || (picture && kBaseClean)) {
+      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, kHeaderBytes + TileFlagBytes(), 0);
+      if (PerPixelHud() && !hud_runs_zeroed_) {
+        dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);
+        hud_runs_zeroed_ = true;
+      }
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
+    if (product_) {
       Push cam;
       cam.a[0] = int32_t(levels_[size_t(top)].w); cam.a[1] = int32_t(levels_[size_t(top)].h);
       cam.a[2] = HudExcludeWord(); cam.a[3] = 1 << top;   // the HUD rule's exclusion (0: off)
@@ -1042,20 +1136,14 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // The final pass writes every pixel; the cleanup then redoes the tiles with a doubt. Zero's base without it (kBaseClean) records neither
     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
     const bool cleanup = product_ || kBaseClean;
-    if (cleanup) {
-      // In CleanBuf (df_common.glsl), the cut at word 14 belongs to the pair.
-      // Later pictures still need fresh indirect arguments, count and tile flags.
-      constexpr VkDeviceSize header_bytes = 16 * sizeof(uint32_t);
-      const VkDeviceSize flag_bytes = VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * sizeof(uint32_t);
-      if (product_ && !first) {
+    if (cleanup && !first) {
+      if (product_) {
+        // Preserve the pair's cut at word 14 on later phases. Reset only
+        // the indirect arguments, count and tile flags for each picture.
         dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 5 * sizeof(uint32_t), 0);
-        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), header_bytes, flag_bytes, 0);
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), kHeaderBytes, TileFlagBytes(), 0);
       } else {
-        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, header_bytes + flag_bytes, 0);
-      }
-      if (product_ && !hud_runs_zeroed_) {
-        dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs
-        hud_runs_zeroed_ = true;
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, kHeaderBytes + TileFlagBytes(), 0);
       }
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
@@ -1140,7 +1228,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clean_pipeline);
       dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[pass.stride * slot_], 0, nullptr);
       dispatch_.cmd_push_constants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clean), &clean);
-      cmd_dispatch_indirect_(cmd, clean_.buffer(), 0);
+      if (grid_cleanup_)
+        dispatch_.cmd_dispatch(cmd, Groups(PictureW(), 16), Groups(PictureH(), 16), 1);
+      else
+        cmd_dispatch_indirect_(cmd, clean_.buffer(), 0);
 #ifdef ZFG_DF_PROFILE
       ProfMark(cmd, uint8_t(Stage::kClean));
 #endif
@@ -1156,10 +1247,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       VkImageBlit blit{};
       blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       blit.srcSubresource.layerCount = 1;
-      blit.srcOffsets[1] = {int32_t(width_), int32_t(height_), 1};
+      blit.srcOffsets[1] = {int32_t(PictureW()), int32_t(PictureH()), 1};
       blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       blit.dstSubresource.layerCount = 1;
-      blit.dstOffsets[1] = {int32_t(width_), int32_t(height_), 1};
+      blit.dstOffsets[1] = blit.srcOffsets[1];
       dispatch_.cmd_blit_image(cmd, fallback_output_.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
       ImageBarrier(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, output.layout, VK_PIPELINE_STAGE_2_BLIT_BIT,
@@ -1199,7 +1290,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     for (OwnedImage* image : {&flow_image_[0], &flow_image_[1], &fallback_output_, &tight_[0], &tight_[1]}) {
       image->Destroy(vulkan_, dispatch_);
     }
-    for (OwnedBuffer* buffer : {&pyramid_, &flow_, &patch_flow_, &middle_, &dummy_, &clean_, &hud_runs_, &halo_, &rule_cells_}) buffer->Destroy(vulkan_, dispatch_);
+    for (OwnedBuffer* buffer : {&flow_, &patch_flow_, &middle_, &dummy_, &clean_, &hud_runs_, &halo_, &rule_cells_}) buffer->Destroy(vulkan_, dispatch_);
 #ifdef ZFG_DF_ALT_PASS
     alt_.Destroy(vulkan_, dispatch_);
 #endif
@@ -1213,6 +1304,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   Backend backend_;
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7
+  VkExtent2D requested_picture_{};
   uint32_t picture_w_ = 0, picture_h_ = 0;  // the picture's size when it is not the flow's Reals' size (RC7)
   bool product_ = false;       // RC5 itself: the flow's grid and the loop's limit follow the resolution
   bool have_last_ = false;     // the flow images hold last pair's answer
@@ -1234,15 +1326,17 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   bool initialized_ = false;
   bool use_subgroup_ = false;
   bool use_quad_ = false;
+  bool grid_cleanup_ = false;
   bool direct_output_ = false;
 #ifdef ZFG_DF_DIRECT_RGBA8
   VkPipeline rgba8_final_ = VK_NULL_HANDLE, rgba8_phase_ = VK_NULL_HANDLE, rgba8_clean_ = VK_NULL_HANDLE;
 #endif
   uint32_t width_ = 0, height_ = 0;
+  VkFormatProperties input_caps_{}, output_caps_{};
   VkFormat input_format_ = VK_FORMAT_UNDEFINED;
   VkFormat output_format_ = VK_FORMAT_UNDEFINED;
   std::vector<Level> levels_;
-  uint32_t pyramid_floats_ = 0, flow_vectors_ = 0, max_patches_ = 1;
+  uint32_t flow_vectors_ = 0, max_patches_ = 1;
 
   std::array<Pass, size_t(Stage::kCount)> passes_{};
   std::array<OwnedImage, kMaxLevels> pyr_a_, pyr_b_;  // the luma pyramid per level (level 0: a 1 x 1 stand-in)
@@ -1252,7 +1346,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   OwnedImage flow_image_[2];               // the finest solved flow per direction (RGBA16F: the flow, the guide luma)
   OwnedImage fallback_output_;             // the output when it cannot be written directly (then blitted)
   OwnedImage tight_[2];                    // cropped copies of A and B (allocated on first use)
-  OwnedBuffer pyramid_, flow_, patch_flow_, middle_, dummy_, clean_, halo_;
+  OwnedBuffer flow_, patch_flow_, middle_, dummy_, clean_, halo_;
   OwnedBuffer hud_runs_;      // RZ+ HUD hold: one run of pairs per picture pixel (product only)
   OwnedBuffer rule_cells_;    // RZ+ HUD rule: per 4 x 4 cell its run and its weight (ZFG_DF_HUD_RULE)
   bool hud_runs_zeroed_ = false;

@@ -231,7 +231,8 @@ option: more latency than the presenter (~64 against 55-60 ms on the Adreno
 - `A2B10G10R10_UNORM_PACK32` storage images that can be blitted from, and an
   input format that can be sampled with linear filtering (`R8_UNORM` storage
   images too for the HUD path).
-- A picture from 64 x 64 to 16384 x 16384.
+- Frame generation accepts 64–16,384 pixels per axis, subject to the
+  [device limits](INTEGRATION.md#3-size-it) checked by `Resize`.
 
 Optional features the device has enabled make it faster (half-precision
 colour, 64-wide subgroups, cubic filtering). Every backend gives the same

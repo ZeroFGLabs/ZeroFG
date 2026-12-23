@@ -12,6 +12,8 @@ struct VulkanDispatch {
   PFN_vkGetPhysicalDeviceProperties get_physical_device_properties = nullptr;
   PFN_vkGetPhysicalDeviceFormatProperties get_physical_device_format_properties =
       nullptr;
+  PFN_vkGetPhysicalDeviceImageFormatProperties get_physical_device_image_format_properties =
+      nullptr;
 
   PFN_vkCreateImage create_image = nullptr;
   PFN_vkDestroyImage destroy_image = nullptr;
@@ -86,11 +88,16 @@ struct VulkanDispatch {
         reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
             get_instance_proc_addr(
                 instance, "vkGetPhysicalDeviceFormatProperties"));
+    get_physical_device_image_format_properties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+            get_instance_proc_addr(
+                instance, "vkGetPhysicalDeviceImageFormatProperties"));
 
     if (!get_device_proc_addr ||
         !get_physical_device_memory_properties ||
         !get_physical_device_properties ||
-        !get_physical_device_format_properties) {
+        !get_physical_device_format_properties ||
+        !get_physical_device_image_format_properties) {
       return false;
     }
 
