@@ -13083,7 +13083,8 @@ struct ZeroFGIndependentPresenter::Impl {
     const uint64_t snapshot_now_ns = PresenterMonotonicTimeNs();
     std::array<std::array<uint32_t, size_t(LogicalOutputState::kCount)>, 2>
         logical_states = {};
-    uint32_t max_earlier_unfunded = 0;
+    uint64_t latest_waiting_post_sequence = 0;
+    bool has_waiting_post = false;
     uint32_t live_future_real_commitments = 0;
     uint32_t pending_uncommitted_real = 0;
     uint32_t pending_real_with_nominal_commitment = 0;
@@ -13106,9 +13107,9 @@ struct ZeroFGIndependentPresenter::Impl {
       ++logical_states[size_t(logical.candidate.kind)]
                       [size_t(logical.state)];
       if (logical.state == LogicalOutputState::kWaitingPost) {
-        max_earlier_unfunded = std::max(
-            max_earlier_unfunded,
-            CountEarlierUnfundedFinalOutputs(logical.sequence_id));
+        latest_waiting_post_sequence =
+            std::max(latest_waiting_post_sequence, logical.sequence_id);
+        has_waiting_post = true;
       }
       if (logical.state != LogicalOutputState::kDropped &&
           logical.candidate.kind == CandidateKind::kReal) {
@@ -13134,6 +13135,17 @@ struct ZeroFGIndependentPresenter::Impl {
             last_live_real = &logical;
           }
         }
+      }
+    }
+    // The earlier-unfunded count is monotonic by sequence. The maximum
+    // over WaitingPost entries is therefore the count before the latest one;
+    // compute it once instead of rescanning logical_outputs for each entry.
+    uint32_t max_earlier_unfunded = 0;
+    if (has_waiting_post) {
+      for (const LogicalOutput& logical : logical_outputs) {
+        max_earlier_unfunded +=
+            logical.sequence_id < latest_waiting_post_sequence &&
+            LogicalNeedsFutureFinalOutput(logical);
       }
     }
     pipeline_snapshot_logical_total.store(logical_total,
