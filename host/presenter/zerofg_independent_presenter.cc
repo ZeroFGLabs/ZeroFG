@@ -12377,32 +12377,39 @@ struct ZeroFGIndependentPresenter::Impl {
     return CountFreeCandidateSlots() < kCandidateReserveTarget;
   }
 
-  bool FinalOutputHasLiveLogicalOwner(uint32_t final_output_index) const {
+  std::array<bool, kFinalOutputPoolSize>
+  LiveLogicalFinalOutputOwners() const {
+    std::array<bool, kFinalOutputPoolSize> owners = {};
     for (const LogicalOutput& logical : logical_outputs) {
-      if (logical.state == LogicalOutputState::kFinalReady &&
-          logical.final_output_index == final_output_index) {
-        return true;
+      if (logical.state != LogicalOutputState::kFinalReady) {
+        continue;
+      }
+      const uint32_t index = logical.final_output_index;
+      if (index < kFinalOutputPoolSize) {
+        owners[index] = true;
       }
     }
-    return false;
+    return owners;
   }
 
   uint32_t CountOrphanReadyFinalOutputs() const {
+    const auto live_owners = LiveLogicalFinalOutputOwners();
     uint32_t count = 0;
     for (uint32_t i = 0; i < kFinalOutputPoolSize; ++i) {
       count += final_outputs[i].state.load(std::memory_order_acquire) ==
                    FinalOutputState::kReady &&
-               !FinalOutputHasLiveLogicalOwner(i);
+               !live_owners[i];
     }
     return count;
   }
 
   bool RecoverOrphanReadyFinalOutputs() {
+    const auto live_owners = LiveLogicalFinalOutputOwners();
     bool progress = false;
     for (uint32_t i = 0; i < kFinalOutputPoolSize; ++i) {
       if (final_outputs[i].state.load(std::memory_order_acquire) !=
               FinalOutputState::kReady ||
-          FinalOutputHasLiveLogicalOwner(i)) {
+          live_owners[i]) {
         continue;
       }
       // kReady proves post completion and no Surface transaction has consumed
