@@ -12203,32 +12203,43 @@ struct ZeroFGIndependentPresenter::Impl {
                                  LogicalOutputState state,
                                  uint64_t post_submit_soft_deadline_ns = 0,
                                  uint64_t final_ready_soft_deadline_ns = 0) {
+    uint32_t free_index = UINT32_MAX;
+    uint32_t logical_total = 0;
+    uint32_t logical_synthetic = 0;
     for (uint32_t i = 0; i < kLogicalOutputCapacity; ++i) {
-      LogicalOutput& output = logical_outputs[i];
-      if (output.state != LogicalOutputState::kFree) {
+      const LogicalOutput& current = logical_outputs[i];
+      if (current.state == LogicalOutputState::kFree) {
+        if (free_index == UINT32_MAX) {
+          free_index = i;
+        }
         continue;
       }
-      output = {};
-      output.state = state;
-      output.token = next_logical_token++;
-      output.sequence_id = next_logical_sequence++;
-      output.post_submit_soft_deadline_ns = post_submit_soft_deadline_ns;
-      output.final_ready_soft_deadline_ns = final_ready_soft_deadline_ns;
-      output.dispatch_lead_ns = dispatch_lead_ns;
-      output.source_period_epoch = period_epoch;
-      output.latency_epoch = latency_epoch;
-      output.operating_latency_ns = operating_latency_ns;
-      output.candidate = candidate;
-      logical_output_high_water =
-          std::max(logical_output_high_water, CountLogicalOutputs());
-      if (candidate.kind == CandidateKind::kSynthetic) {
-        logical_synthetic_high_water = std::max(
-            logical_synthetic_high_water,
-            CountLogicalOutputs(CandidateKind::kSynthetic));
-      }
-      return i;
+      ++logical_total;
+      logical_synthetic += current.candidate.kind == CandidateKind::kSynthetic;
     }
-    return UINT32_MAX;
+    if (free_index == UINT32_MAX) {
+      return UINT32_MAX;
+    }
+
+    LogicalOutput& output = logical_outputs[free_index];
+    output = {};
+    output.state = state;
+    output.token = next_logical_token++;
+    output.sequence_id = next_logical_sequence++;
+    output.post_submit_soft_deadline_ns = post_submit_soft_deadline_ns;
+    output.final_ready_soft_deadline_ns = final_ready_soft_deadline_ns;
+    output.dispatch_lead_ns = dispatch_lead_ns;
+    output.source_period_epoch = period_epoch;
+    output.latency_epoch = latency_epoch;
+    output.operating_latency_ns = operating_latency_ns;
+    output.candidate = candidate;
+    logical_output_high_water =
+        std::max(logical_output_high_water, logical_total + 1);
+    if (candidate.kind == CandidateKind::kSynthetic) {
+      logical_synthetic_high_water = std::max(
+          logical_synthetic_high_water, logical_synthetic + 1);
+    }
+    return free_index;
   }
 
   void ConfigureLogicalStaging(LogicalOutput& logical,
@@ -12548,9 +12559,15 @@ struct ZeroFGIndependentPresenter::Impl {
   }
 
   bool HasLogicalCapacityForSynthetic() const {
-    const uint32_t logical_total = CountLogicalOutputs();
-    const uint32_t logical_synthetic =
-        CountLogicalOutputs(CandidateKind::kSynthetic);
+    uint32_t logical_total = 0;
+    uint32_t logical_synthetic = 0;
+    for (const LogicalOutput& output : logical_outputs) {
+      if (output.state == LogicalOutputState::kFree) {
+        continue;
+      }
+      ++logical_total;
+      logical_synthetic += output.candidate.kind == CandidateKind::kSynthetic;
+    }
     const uint32_t free = kLogicalOutputCapacity - logical_total;
     // Preserve capacity both for every accepted/reserved Real currently
     // lacking a logical entry and for the maximum bounded Real ownership
