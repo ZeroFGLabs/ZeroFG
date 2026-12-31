@@ -204,11 +204,13 @@ class InlinePacer {
   }
 
   uint64_t NeedPercentile() const {
-    std::array<uint64_t, kNeedWindow> sorted = {};
-    std::copy(needs_.begin(), needs_.begin() + need_count_, sorted.begin());
-    std::sort(sorted.begin(), sorted.begin() + need_count_);
+    std::array<uint64_t, kNeedWindow> samples = {};
+    std::copy(needs_.begin(), needs_.begin() + need_count_, samples.begin());
     const size_t rank = (need_count_ * kNeedPercentile + 99) / 100;
-    return sorted[std::min(need_count_ - 1, rank ? rank - 1 : 0)];
+    const size_t index = std::min(need_count_ - 1, rank ? rank - 1 : 0);
+    std::nth_element(samples.begin(), samples.begin() + index,
+                     samples.begin() + need_count_);
+    return samples[index];
   }
 
   void Remember(uint64_t issue_ns, uint64_t display_ns) {
@@ -261,11 +263,13 @@ class InlineReadiness {
   // kCompletionPercentile of the measured completions (kStartNs until kMinSamples).
   uint64_t CompletionNs() const {
     if (count_ < kMinSamples) return kStartNs;
-    std::array<uint64_t, kWindow> sorted = {};
-    std::copy(delays_.begin(), delays_.begin() + count_, sorted.begin());
-    std::sort(sorted.begin(), sorted.begin() + count_);
+    std::array<uint64_t, kWindow> samples = {};
+    std::copy(delays_.begin(), delays_.begin() + count_, samples.begin());
     const size_t rank = (count_ * kCompletionPercentile + 99) / 100;
-    return sorted[std::min(count_ - 1, rank ? rank - 1 : 0)];
+    const size_t index = std::min(count_ - 1, rank ? rank - 1 : 0);
+    std::nth_element(samples.begin(), samples.begin() + index,
+                     samples.begin() + count_);
+    return samples[index];
   }
 
   void Reset() {
