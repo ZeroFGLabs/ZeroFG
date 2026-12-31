@@ -438,30 +438,45 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkImageView view_b = crop ? tight_[1].view() : current.view;
     const VkImageLayout layout_a = crop ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previous.layout;
     const VkImageLayout layout_b = crop ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : current.layout;
+    // Keep descriptor infos stable while queuing writes, then update all per-record image bindings in one Vulkan call.
+    std::vector<VkDescriptorImageInfo> descriptor_infos;
+    std::vector<VkWriteDescriptorSet> descriptor_writes;
+    const size_t descriptor_capacity = levels_.size() * 4 + 16;
+    descriptor_infos.reserve(descriptor_capacity);
+    descriptor_writes.reserve(descriptor_capacity);
     for (Stage stage : {Stage::kDown, Stage::kDownB}) {
       if (stage == Stage::kDownB && !retain_pyramid_) continue;
       for (uint32_t level = 0; level < uint32_t(levels_.size()); ++level) {
         const uint32_t set = Copy(stage, PyramidSet(level));
-        BindSampled(stage, set, 13, view_a, layout_a);
-        BindSampled(stage, set, 14, view_b, layout_b);
+        QueueSampled(stage, set, 13, view_a, layout_a, descriptor_infos, descriptor_writes);
+        QueueSampled(stage, set, 14, view_b, layout_b, descriptor_infos, descriptor_writes);
       }
     }
-    BindSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 13, picture_a ? picture_a->view : view_a, picture_a ? picture_a->layout : layout_a);
-    BindSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 14, picture_b ? picture_b->view : view_b, picture_b ? picture_b->layout : layout_b);
-    // 1.2.1: the halo disguise (its decision and the cleanup's fill) reads the same Reals as the final pass, in this flight's copy of the sets.
+    QueueSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 13, picture_a ? picture_a->view : view_a,
+                 picture_a ? picture_a->layout : layout_a, descriptor_infos, descriptor_writes);
+    QueueSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 14, picture_b ? picture_b->view : view_b,
+                 picture_b ? picture_b->layout : layout_b, descriptor_infos, descriptor_writes);
+    // The halo disguise and cleanup read the same Reals as the final pass, in this flight's copy of the sets.
     for (Stage stage : {Stage::kClean, Stage::kHalo}) {
-      BindSampled(stage, Copy(stage, 0), 13, picture_a ? picture_a->view : view_a, picture_a ? picture_a->layout : layout_a);
-      BindSampled(stage, Copy(stage, 0), 14, picture_b ? picture_b->view : view_b, picture_b ? picture_b->layout : layout_b);
+      QueueSampled(stage, Copy(stage, 0), 13, picture_a ? picture_a->view : view_a,
+                   picture_a ? picture_a->layout : layout_a, descriptor_infos, descriptor_writes);
+      QueueSampled(stage, Copy(stage, 0), 14, picture_b ? picture_b->view : view_b,
+                   picture_b ? picture_b->layout : layout_b, descriptor_infos, descriptor_writes);
     }
     if (output_or_null) {
-      BindStorageImage(Stage::kClean, Copy(Stage::kClean, 0), 20, write_direct ? output_or_null->view : fallback_output_.view());
-      BindStorageImage(Stage::kFinal, Copy(Stage::kFinal, 0), 20, write_direct ? output_or_null->view : fallback_output_.view());
+      QueueStorageImage(Stage::kClean, Copy(Stage::kClean, 0), 20,
+                        write_direct ? output_or_null->view : fallback_output_.view(), descriptor_infos, descriptor_writes);
+      QueueStorageImage(Stage::kFinal, Copy(Stage::kFinal, 0), 20,
+                        write_direct ? output_or_null->view : fallback_output_.view(), descriptor_infos, descriptor_writes);
     }
     if (crop) {
-      BindSampled(Stage::kCrop, Copy(Stage::kCrop, 0), 0, previous.view, previous.layout);
-      BindStorageImage(Stage::kCrop, Copy(Stage::kCrop, 0), 1, tight_[0].view());
-      BindSampled(Stage::kCrop, Copy(Stage::kCrop, 1), 0, current.view, current.layout);
-      BindStorageImage(Stage::kCrop, Copy(Stage::kCrop, 1), 1, tight_[1].view());
+      QueueSampled(Stage::kCrop, Copy(Stage::kCrop, 0), 0, previous.view, previous.layout, descriptor_infos, descriptor_writes);
+      QueueStorageImage(Stage::kCrop, Copy(Stage::kCrop, 0), 1, tight_[0].view(), descriptor_infos, descriptor_writes);
+      QueueSampled(Stage::kCrop, Copy(Stage::kCrop, 1), 0, current.view, current.layout, descriptor_infos, descriptor_writes);
+      QueueStorageImage(Stage::kCrop, Copy(Stage::kCrop, 1), 1, tight_[1].view(), descriptor_infos, descriptor_writes);
+    }
+    if (!descriptor_writes.empty()) {
+      dispatch_.update_descriptor_sets(vulkan_.device, uint32_t(descriptor_writes.size()), descriptor_writes.data(), 0, nullptr);
     }
 
 #ifdef ZFG_DF_PROFILE
@@ -848,6 +863,30 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     write.pImageInfo = &info;
     dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+  }
+
+  void QueueSampled(Stage stage, uint32_t set, uint32_t binding, VkImageView view, VkImageLayout layout,
+                    std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) {
+    infos.push_back({sampler_, view, layout});
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = P(stage).sets[set];
+    write.dstBinding = binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &infos.back();
+    writes.push_back(write);
+  }
+
+  void QueueStorageImage(Stage stage, uint32_t set, uint32_t binding, VkImageView view,
+                         std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) {
+    infos.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = P(stage).sets[set];
+    write.dstBinding = binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write.pImageInfo = &infos.back();
+    writes.push_back(write);
   }
 
   // Everything but the Reals and the output, for every set of every df pass: set l binds level l's textures (the pyramid pass, its finer
