@@ -95,6 +95,9 @@ class HudLayer::Impl {
     if (dispatch_.create_sampler(vulkan_.device, &sampler_info, vulkan_.allocator, &sampler_) != VK_SUCCESS) {
       return false;
     }
+    descriptor_infos_.reserve(16);
+    descriptor_buffer_infos_.reserve(4);
+    descriptor_writes_.reserve(20);
     const VkDescriptorType kSampler = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType kImage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const VkDescriptorType kBuffer = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -145,6 +148,7 @@ class HudLayer::Impl {
       DestroyResources();
       return status;
     }
+    BindStaticDescriptors();
     ready_ = true;
     return Status::kSuccess;
   }
@@ -191,11 +195,10 @@ class HudLayer::Impl {
     // until the next pair's prep); only the engine's phase and the compose, on this record's own copy of the compose set.
     if (repeat && pair_ready_) {
       slot_ = (slot_ + 1) % slots_;
-      BindSampled(kCompose, 0, current_hud.p.view, current_hud.p.layout);
-      BindSampled(kCompose, 1, current_hud.w.view, current_hud.w.layout);
-      BindStorage(kCompose, 2, keep_.view());
-      BindStorage(kCompose, 3, in_place ? output.view : picture_.view());
-      BindBuffer(kCompose, 4, tiles_.buffer());
+      QueueSampled(kCompose, 0, current_hud.p.view, current_hud.p.layout);
+      QueueSampled(kCompose, 1, current_hud.w.view, current_hud.w.layout);
+      QueueStorage(kCompose, 3, in_place ? output.view : picture_.view());
+      FlushDescriptorWrites();
       // The first phase's prep may be in an earlier submission: its writes are made visible to this one's reads.
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
@@ -213,29 +216,24 @@ class HudLayer::Impl {
 
     // The record before may still be running: this one takes the next copy of the sets.
     slot_ = (slot_ + 1) % slots_;
-    BindSampled(kOccupancy, 0, previous_hud.p.view, previous_hud.p.layout);
-    BindSampled(kOccupancy, 1, previous_hud.w.view, previous_hud.w.layout);
-    BindSampled(kOccupancy, 2, current_hud.p.view, current_hud.p.layout);
-    BindSampled(kOccupancy, 3, current_hud.w.view, current_hud.w.layout);
-    BindBuffer(kOccupancy, 4, occupancy_.buffer());
-    BindSampled(kPrep, 0, previous.view, previous.layout);
-    BindSampled(kPrep, 1, current.view, current.layout);
-    BindSampled(kPrep, 2, previous_hud.p.view, previous_hud.p.layout);
-    BindSampled(kPrep, 3, previous_hud.w.view, previous_hud.w.layout);
-    BindSampled(kPrep, 4, current_hud.p.view, current_hud.p.layout);
-    BindSampled(kPrep, 5, current_hud.w.view, current_hud.w.layout);
-    BindStorage(kPrep, 6, world_[ia].view());
-    BindStorage(kPrep, 7, world_[ib].view());
-    BindStorage(kPrep, 8, keep_.view());
-    BindBuffer(kPrep, 9, tiles_.buffer());
-    BindBuffer(kPrep, 10, occupancy_.buffer());
-    BindBuffer(kPrep, 11, listed_[ia].buffer());  // what the pair before marked in world_[ia], when it was its B
-    BindBuffer(kPrep, 12, listed_[ib].buffer());
-    BindSampled(kCompose, 0, current_hud.p.view, current_hud.p.layout);
-    BindSampled(kCompose, 1, current_hud.w.view, current_hud.w.layout);
-    BindStorage(kCompose, 2, keep_.view());
-    BindStorage(kCompose, 3, in_place ? output.view : picture_.view());
-    BindBuffer(kCompose, 4, tiles_.buffer());
+    QueueSampled(kOccupancy, 0, previous_hud.p.view, previous_hud.p.layout);
+    QueueSampled(kOccupancy, 1, previous_hud.w.view, previous_hud.w.layout);
+    QueueSampled(kOccupancy, 2, current_hud.p.view, current_hud.p.layout);
+    QueueSampled(kOccupancy, 3, current_hud.w.view, current_hud.w.layout);
+    QueueSampled(kPrep, 0, previous.view, previous.layout);
+    QueueSampled(kPrep, 1, current.view, current.layout);
+    QueueSampled(kPrep, 2, previous_hud.p.view, previous_hud.p.layout);
+    QueueSampled(kPrep, 3, previous_hud.w.view, previous_hud.w.layout);
+    QueueSampled(kPrep, 4, current_hud.p.view, current_hud.p.layout);
+    QueueSampled(kPrep, 5, current_hud.w.view, current_hud.w.layout);
+    QueueStorage(kPrep, 6, world_[ia].view());
+    QueueStorage(kPrep, 7, world_[ib].view());
+    QueueBuffer(kPrep, 11, listed_[ia].buffer());  // what the pair before marked in world_[ia], when it was its B
+    QueueBuffer(kPrep, 12, listed_[ib].buffer());
+    QueueSampled(kCompose, 0, current_hud.p.view, current_hud.p.layout);
+    QueueSampled(kCompose, 1, current_hud.w.view, current_hud.w.layout);
+    QueueStorage(kCompose, 3, in_place ? output.view : picture_.view());
+    FlushDescriptorWrites();
 
     const HudPush push{{int32_t(rect.x), int32_t(rect.y)}, {int32_t(width_), int32_t(height_)}, {int32_t(pa.x), int32_t(pa.y)},
                        {int32_t(wa.x), int32_t(wa.y)},     {int32_t(pb.x), int32_t(pb.y)},     {int32_t(wb.x), int32_t(wb.y)},
@@ -425,37 +423,61 @@ class HudLayer::Impl {
     return dispatch_.allocate_descriptor_sets(vulkan_.device, &dsa, pass->sets.data()) == VK_SUCCESS;
   }
 
-  void BindSampled(Stage stage, uint32_t binding, VkImageView view, VkImageLayout layout) {
-    VkDescriptorImageInfo info{sampler_, view, layout};
+  void QueueSampled(Stage stage, uint32_t binding, VkImageView view, VkImageLayout layout) {
+    descriptor_infos_.push_back({sampler_, view, layout});
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = passes_[stage].sets[slot_];
     write.dstBinding = binding;
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    write.pImageInfo = &descriptor_infos_.back();
+    descriptor_writes_.push_back(write);
   }
 
-  void BindStorage(Stage stage, uint32_t binding, VkImageView view) {
-    VkDescriptorImageInfo info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+  void QueueStorage(Stage stage, uint32_t binding, VkImageView view) {
+    descriptor_infos_.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = passes_[stage].sets[slot_];
     write.dstBinding = binding;
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    write.pImageInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    write.pImageInfo = &descriptor_infos_.back();
+    descriptor_writes_.push_back(write);
   }
 
-  void BindBuffer(Stage stage, uint32_t binding, VkBuffer buffer) {
-    VkDescriptorBufferInfo info{buffer, 0, VK_WHOLE_SIZE};
+  void QueueBuffer(Stage stage, uint32_t binding, VkBuffer buffer) {
+    descriptor_buffer_infos_.push_back({buffer, 0, VK_WHOLE_SIZE});
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = passes_[stage].sets[slot_];
     write.dstBinding = binding;
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    write.pBufferInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    write.pBufferInfo = &descriptor_buffer_infos_.back();
+    descriptor_writes_.push_back(write);
+  }
+
+  void FlushDescriptorWrites() {
+    if (!descriptor_writes_.empty()) {
+      dispatch_.update_descriptor_sets(vulkan_.device, uint32_t(descriptor_writes_.size()), descriptor_writes_.data(), 0, nullptr);
+      descriptor_writes_.clear();
+      descriptor_infos_.clear();
+      descriptor_buffer_infos_.clear();
+    }
+  }
+
+  void BindStaticDescriptors() {
+    const uint32_t saved_slot = slot_;
+    for (uint32_t slot = 0; slot < slots_; ++slot) {
+      slot_ = slot;
+      QueueBuffer(kOccupancy, 4, occupancy_.buffer());
+      QueueStorage(kPrep, 8, keep_.view());
+      QueueBuffer(kPrep, 9, tiles_.buffer());
+      QueueBuffer(kPrep, 10, occupancy_.buffer());
+      QueueStorage(kCompose, 2, keep_.view());
+      QueueBuffer(kCompose, 4, tiles_.buffer());
+      FlushDescriptorWrites();
+    }
+    slot_ = saved_slot;
   }
 
   void MemoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
@@ -529,6 +551,9 @@ class HudLayer::Impl {
   uint32_t slot_ = 0;
   VkSampler sampler_ = VK_NULL_HANDLE;
   std::array<Pass, kStages> passes_{};
+  std::vector<VkDescriptorImageInfo> descriptor_infos_;
+  std::vector<VkDescriptorBufferInfo> descriptor_buffer_infos_;
+  std::vector<VkWriteDescriptorSet> descriptor_writes_;
   OwnedImage keep_, picture_;
   std::array<OwnedImage, 2> world_;
   OwnedBuffer tiles_, occupancy_;
