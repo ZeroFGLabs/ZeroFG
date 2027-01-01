@@ -41,13 +41,14 @@ void main() {
     DF_ONE_PATCH(i1, j1 - 1)
     DF_ONE_PATCH(i1 - 1, j1)
     DF_ONE_PATCH(i1, j1)
+    vec2 refined = still * su / sw;
     if ((DF_PRODUCT_OPTS & 16) != 0 && pc.c.y != 0) {
       // Product RZ consumes the finest answer through its texture. Up will
       // replace this level's buffer before the next pair's patch reads it.
-      store_flow_t(d, x, y, still * su / sw);
+      store_flow_t(d, x, y, refined);
     } else {
-      flow[k] = still * su / sw;
-      if (pc.c.y != 0) store_flow_t(d, x, y, still * su / sw);
+      flow[k] = refined;
+      if (pc.c.y != 0) store_flow_t(d, x, y, refined);
     }
     return;
   }
