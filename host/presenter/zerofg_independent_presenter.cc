@@ -13052,6 +13052,11 @@ struct ZeroFGIndependentPresenter::Impl {
     if (!job.active || job.chained_to_post) {
       return false;
     }
+    // A host-polled generator has no GPU timeline to chain to Post.
+    // Keep observing even a live ticket, including during drain.
+    if (job.submit.completion_semaphore == VK_NULL_HANDLE) {
+      return true;
+    }
     if (job.logical_index >= kLogicalOutputCapacity) {
       return true;
     }
@@ -13701,6 +13706,13 @@ struct ZeroFGIndependentPresenter::Impl {
         logical.synthetic_presentation_retired
             ? 0
             : logical.candidate.target_time_ns);
+    // A polled batch still needs to reacquire its images before Post.
+    // A first check timed to a whole output period can already be too late.
+    if (result.completion_semaphore == VK_NULL_HANDLE) {
+      job.next_observation_time_ns = std::min(
+          job.next_observation_time_ns,
+          SaturatingAddNs(generation_submit_ns, 2000000ull));
+    }
     generation_queue_wait_ns.Add(result.queue_wait_ns);
     generation_submit_host_ns.Add(result.submit_host_ns);
     last_generation_owner_stats = result.completion_owner_stats;
@@ -13728,10 +13740,8 @@ struct ZeroFGIndependentPresenter::Impl {
     source_protection_after_issue_sequence =
         xe::internal::source_issue_period_ring().sequence.load(
             std::memory_order_acquire);
-    // Generation has already published immutable image identity and a GPU
-    // timeline dependency. Make the candidate Post-actionable immediately;
-    // Post will wait on the dependency in Vulkan rather than requiring a CPU
-    // completion observation between the two stages.
+    // Publish the image identity now. Post can chain a GPU timeline
+    // immediately. Without one, PostJitActionable waits for a ready poll.
     logical.candidate.image = result.image;
     logical.candidate.view = result.view;
     logical.candidate.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -13835,6 +13845,11 @@ struct ZeroFGIndependentPresenter::Impl {
       job.next_observation_time_ns = StageObservationTimeNs(
           PresenterMonotonicTimeNs(), StageObservationRetryIntervalNs(),
           soft_deadline_ns, hard_deadline_ns);
+      if (job.submit.completion_semaphore == VK_NULL_HANDLE) {
+        job.next_observation_time_ns = std::min(
+            job.next_observation_time_ns,
+            SaturatingAddNs(PresenterMonotonicTimeNs(), kOwnershipPollIntervalNs));
+      }
       ++generation_poll_retry_scheduled_total;
       return poll;
     }
@@ -13942,6 +13957,14 @@ struct ZeroFGIndependentPresenter::Impl {
 
   bool PostJitActionable(LogicalOutput& logical, uint64_t now_ns) {
     if (logical.candidate.kind == CandidateKind::kSynthetic) {
+      // Both targeted and ordinary Post submissions pass this gate.
+      // PollGenerationJobs clears active after the adapter signals ready.
+      const uint32_t index = logical.candidate.synthetic_index;
+      if (index < kSyntheticPoolSize && generation_jobs[index].active &&
+          generation_jobs[index].submit.completion_semaphore ==
+              VK_NULL_HANDLE) {
+        return false;
+      }
       if (logical.post_submit_not_before_ns &&
           now_ns < logical.post_submit_not_before_ns &&
           !logical.post_jit_deferred_recorded) {

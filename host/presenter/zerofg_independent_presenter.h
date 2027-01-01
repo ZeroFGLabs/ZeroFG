@@ -182,6 +182,8 @@ class ZeroFGIndependentPresenter final {
     uint64_t setup_ns = 0;
     uint64_t total_ns = 0;
     uint64_t signal_value = 0;
+    // Null selects host observation. GenerationPollCallback must report
+    // ready only when Post can sample the image without a semaphore wait.
     VkSemaphore completion_semaphore = VK_NULL_HANDLE;
     uint64_t submit_time_ns = 0;
     uint64_t service_gpu_ns = 0;
