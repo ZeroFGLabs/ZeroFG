@@ -700,7 +700,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkSpecializationInfo spec_info{3, spec_entries, sizeof(spec_values), spec_values};
     cpi.stage.pSpecializationInfo = &spec_info;
     cpi.layout = layout;
-    const VkResult result = dispatch_.create_compute_pipelines(vulkan_.device, VK_NULL_HANDLE, 1, &cpi, vulkan_.allocator, pipeline);
+    const VkPipelineCache cache =
+        vulkan_.pipeline_cache ? vulkan_.pipeline_cache(vulkan_.device) : VK_NULL_HANDLE;
+    const VkResult result = dispatch_.create_compute_pipelines(
+        vulkan_.device, cache, 1, &cpi, vulkan_.allocator, pipeline);
     dispatch_.destroy_shader_module(vulkan_.device, module, vulkan_.allocator);
     return result == VK_SUCCESS;
   }

@@ -400,7 +400,10 @@ class HudLayer::Impl {
     cpi.stage.module = module;
     cpi.stage.pName = "main";
     cpi.layout = pass->layout;
-    const VkResult result = dispatch_.create_compute_pipelines(vulkan_.device, VK_NULL_HANDLE, 1, &cpi, vulkan_.allocator, &pass->pipeline);
+    const VkPipelineCache cache =
+        vulkan_.pipeline_cache ? vulkan_.pipeline_cache(vulkan_.device) : VK_NULL_HANDLE;
+    const VkResult result = dispatch_.create_compute_pipelines(
+        vulkan_.device, cache, 1, &cpi, vulkan_.allocator, &pass->pipeline);
     dispatch_.destroy_shader_module(vulkan_.device, module, vulkan_.allocator);
     if (result != VK_SUCCESS) return false;
     std::vector<VkDescriptorPoolSize> sizes;
