@@ -11,12 +11,13 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 const bool CUT_LIT = (DF_PRODUCT_OPTS & 128) != 0;
-const int CUT_SHARED = (DF_PRODUCT_OPTS & 2) != 0 ? 64 : 1;
-const int LIT_SHARED = (DF_PRODUCT_OPTS & 2) != 0 && CUT_LIT ? 64 : 1;
-shared uvec4 cut_sums4[CUT_SHARED];
-shared uvec2 cut_sums2[CUT_SHARED];
-shared uvec4 lit_sums4[LIT_SHARED];
-shared uvec2 lit_sums2[LIT_SHARED];
+// Keep the extent independent of specialization. On Adreno 740 the
+// option-sized arrays corrupt the sums even with grouped reduction on.
+// Each array needs one entry per invocation in the 8 x 8 group.
+shared uvec4 cut_sums4[64];
+shared uvec2 cut_sums2[64];
+shared uvec4 lit_sums4[64];
+shared uvec2 lit_sums2[64];
 
 void main() {
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
