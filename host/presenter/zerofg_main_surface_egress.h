@@ -664,6 +664,8 @@ class ZeroFGMainSurfaceEgress {
   // its target (the egress's lag, not the lattice's: a slow Source's age is
   // not the Synthetics' fault) holds every Synthetic for kTripHoldPeriods
   // refreshes, so the chain drains; the Synthetics return as the slots free.
+  // A Real still that late after kTripMostPeriods of it is late for another
+  // reason (a target moved early after a hitch), and they return as well.
   bool YieldToReal(const Request& request);
   uint64_t yielded_synthetic_ = 0;
   uint64_t shadow_last_yielded_ = 0;
@@ -671,6 +673,7 @@ class ZeroFGMainSurfaceEgress {
   uint64_t reserved_synthetic_ = 0;
   uint64_t shadow_last_reserved_ = 0;
   uint64_t trip_hold_until_ns_ = 0;
+  uint64_t trip_since_ns_ = 0;
   uint64_t trips_ = 0;
   uint64_t trip_held_synthetic_ = 0;
   uint64_t shadow_last_trips_ = 0;
@@ -678,6 +681,7 @@ class ZeroFGMainSurfaceEgress {
   static constexpr uint32_t kReserveStreak = 3;
   static constexpr uint64_t kTripPeriods = 5;
   static constexpr uint64_t kTripHoldPeriods = 6;
+  static constexpr uint64_t kTripMostPeriods = 24;
   uint32_t backlog_streak_ = 0;
   uint64_t backlog_drained_real_ = 0;
   uint64_t backlog_drained_synthetic_ = 0;

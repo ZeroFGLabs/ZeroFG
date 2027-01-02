@@ -2282,13 +2282,23 @@ void ZeroFGMainSurfaceEgress::ObserveRealLatency(const TimingRecord& record,
     ++shadow_would_trip_;
   }
   // The tripwire (active): the Real's egress lag, target to actualPresentTime.
-  if (vsync_retire_ && record.desired_ns && actual_ns > record.desired_ns) {
+  if (vsync_retire_ && record.desired_ns) {
     const uint64_t period_ns = grid_period_ns_.load(std::memory_order_relaxed);
-    if (period_ns && actual_ns - record.desired_ns > kTripPeriods * period_ns) {
-      if (now_ns >= trip_hold_until_ns_) {
-        ++trips_;
+    if (!period_ns ||
+        actual_ns <= record.desired_ns + kTripPeriods * period_ns) {
+      trip_since_ns_ = 0;
+    } else {
+      if (!trip_since_ns_) {
+        trip_since_ns_ = now_ns;
       }
-      trip_hold_until_ns_ = now_ns + kTripHoldPeriods * period_ns;
+      // Late for this long with no Synthetic in the way: the target is early,
+      // there is no queue to drain, and holding them shows nothing sooner.
+      if (now_ns - trip_since_ns_ <= kTripMostPeriods * period_ns) {
+        if (now_ns >= trip_hold_until_ns_) {
+          ++trips_;
+        }
+        trip_hold_until_ns_ = now_ns + kTripHoldPeriods * period_ns;
+      }
     }
   }
   if (record.desired_ns && record.assigned_vsync_ns &&
