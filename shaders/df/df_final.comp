@@ -130,6 +130,28 @@ vec4 elect_subgroup_alt() {
 }
 #endif
 
+// The late form (2026-12-27, the slimming): the same doubts for fewer reads. Off under the lab forms that use the loop errors as numbers.
+#ifndef ZFG_DF_LATE
+#if defined(ZFG_DF_OCC) || (defined(ZFG_DF_EDGE_CAND) && ZFG_DF_EDGE_CAND > 0)
+#define ZFG_DF_LATE 0
+#else
+#define ZFG_DF_LATE 1
+#endif
+#endif
+// The blunt form: a doubtful pixel is about to be blurred, so it keeps the bilinear colours it already has instead of the ten sharp taps.
+#ifndef ZFG_DF_BLUNT
+#define ZFG_DF_BLUNT 1
+#endif
+// Away from the middle only the nearer Real, the one that weighs more, is read sharp. Five texture reads fewer on the extra pictures of x3 and x4,
+// for 3 to 4 % less fine detail there.
+#ifndef ZFG_DF_NEAR
+#define ZFG_DF_NEAR 1
+#endif
+// The place rule (bit 12) keeps a pixel in place only where the place shows something; see where it is used.
+#ifndef ZFG_DF_PLACE
+#define ZFG_DF_PLACE 1
+#endif
+
 void main() {
 #if ZFG_DF_EDGE_CAND == 7
   elect_group_alt();
@@ -158,8 +180,22 @@ void main() {
   vec3 ca, cb;
   vec3 here_ab[2] = vec3[2](vec3(0.0), vec3(0.0));   // A and B in place when the HUD hold fetched them: the rule's blend reuses them
   bool have_here = false;
+  bool doubt = false;
+#if ZFG_DF_LATE
+  bool late = tx && (DF_OPTS & 64) != 0 && (DF_OPTS & 128) == 0 && (DF_PRODUCT_OPTS & 4) != 0;
+#endif
   if (tx) {
-    vec2 t0 = 0.25 * (full_flow_m(1, sc, px, py) - full_flow_m(0, sc, px, py));
+    const vec3 kLuma = 255.0 * vec3(0.299, 0.587, 0.114);
+#if ZFG_DF_LATE
+    // A and B in place: the guides of the two flows read here, and later the HUD hold's own reads.
+    here_ab[0] = texelFetch(realA, ivec2(x, y), 0).rgb;
+    here_ab[1] = texelFetch(realB, ivec2(x, y), 0).rgb;
+    const vec2 f0 = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(0, sc, px, py, dot(here_ab[0], kLuma)) : full_flow_t(0, sc, px, py);
+    const vec2 f1 = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(1, sc, px, py, dot(here_ab[1], kLuma)) : full_flow_t(1, sc, px, py);
+#else
+    const vec2 f0 = full_flow_m(0, sc, px, py), f1 = full_flow_m(1, sc, px, py);
+#endif
+    vec2 t0 = 0.25 * (f1 - f0);
     pa = vec2(px, py) + t0;
     pb = vec2(px, py) - t0;
 #ifdef ZFG_PHASE
@@ -167,7 +203,7 @@ void main() {
     // flows live on A and on B, so nothing is rescaled from a middle field: the motion of what is at this pixel at that time is the two flows
     // read here, the nearer Real's weighing more (at 0.5 it is the middle's own (F01 - F10) / 2); A's sample lies t of it back, B's 1 - t on.
     const float tph = pc.p.w;
-    vec2 mo = (1.0 - tph) * full_flow_m(0, sc, px, py) - tph * full_flow_m(1, sc, px, py);
+    vec2 mo = (1.0 - tph) * f0 - tph * f1;
     pa = vec2(px, py) - tph * mo;
     pb = vec2(px, py) + (1.0 - tph) * mo;
 #endif
@@ -175,9 +211,17 @@ void main() {
     // landed, so those reads cost the gathers alone.
     ca = real_bil(0, pa.x, pa.y);
     cb = real_bil(1, pb.x, pb.y);
-    const vec3 kLuma = 255.0 * vec3(0.299, 0.587, 0.114);
-    vec2 fa = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(0, sc, pa.x, pa.y, dot(ca, kLuma)) : full_flow_t(0, sc, pa.x, pa.y);
-    vec2 fb = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(1, sc, pb.x, pb.y, dot(cb, kLuma)) : full_flow_t(1, sc, pb.x, pb.y);
+    const float guide_a = dot(ca, kLuma), guide_b = dot(cb, kLuma);
+#if ZFG_DF_LATE
+    vec2 fa, fb;
+    ea = eb = 0.0;
+    if (!late) {
+#else
+    vec2 fa, fb;
+    {
+#endif
+    fa = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(0, sc, pa.x, pa.y, guide_a) : full_flow_t(0, sc, pa.x, pa.y);
+    fb = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(1, sc, pb.x, pb.y, guide_b) : full_flow_t(1, sc, pb.x, pb.y);
     if ((DF_OPTS & 64) != 0) {
       // bit 6, the agreement form: each side's sample must MOVE as the middle pixel claims (A to B by -2 t0). Where the claimed point is hidden
       // in A behind something that moves otherwise (a static head over a panning world), A's sample lands on the occluder, whose own loop
@@ -192,6 +236,7 @@ void main() {
     } else {
       ea = length(fa + full_flow_t(1, sc, pa.x + fa.x, pa.y + fa.y));
       eb = length(fb + full_flow_t(0, sc, pb.x + fb.x, pb.y + fb.y));
+    }
     }
     dis = 255.0 * abs(dot(ca - cb, vec3(0.299, 0.587, 0.114)));  // the doubt keeps the bilinear taps
 #ifdef ZFG_DF_OCC
@@ -483,7 +528,12 @@ void main() {
       // pc.c.z = 1 on the pair's first picture advances it, the other phases of the pair (MFG) only read it.
       const bool hud = (DF_PRODUCT_OPTS & 64) != 0;
       if ((DF_OPTS & 4096) != 0 && (dis > pc.p.y || hud)) {
-        vec3 here_a = texelFetch(realA, ivec2(x, y), 0).rgb, here_b = texelFetch(realB, ivec2(x, y), 0).rgb, differ = abs(here_a - here_b);
+#if ZFG_DF_LATE
+        const vec3 here_a = here_ab[0], here_b = here_ab[1];
+#else
+        const vec3 here_a = texelFetch(realA, ivec2(x, y), 0).rgb, here_b = texelFetch(realB, ivec2(x, y), 0).rgb;
+#endif
+        const vec3 differ = abs(here_a - here_b);
         float most = max(differ.x, max(differ.y, differ.z));
         here_ab[0] = here_a;
         here_ab[1] = here_b;
@@ -513,7 +563,26 @@ void main() {
             held = next >= DF_HUD_PAIRS;
           }
         }
-        if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
+        bool stay = dis > pc.p.y && most * 1000.0 < float(pc.c.y);
+#if ZFG_DF_PLACE
+        // A lamp that lights up while it moves: its two samples disagree by its own change, and A and B agree in place on the background it passes
+        // over. Keeping that background punched black dots into it. So the place gives way where it is flat (nothing 3 px away stands out from it in
+        // both Reals; a letter does) and both samples stand off it to the same side.
+        if (stay && !held) {
+          const ivec2 xy = ivec2(x, y), top = ivec2(W - 1, H - 1);
+          const ivec2 around[4] = ivec2[4](ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3));
+          float stands_a = 0.0, stands_b = 0.0;
+          for (int k = 0; k < 4; ++k) {
+            const ivec2 q = clamp(xy + around[k], ivec2(0), top);
+            stands_a = max(stands_a, hud_l1(here_a, texelFetch(realA, q, 0).rgb));
+            stands_b = max(stands_b, hud_l1(here_b, texelFetch(realB, q, 0).rgb));
+          }
+          const vec3 L = vec3(0.299, 0.587, 0.114);
+          const float here = 0.5 * dot(here_a + here_b, L), off_a = dot(ca, L) - here, off_b = dot(cb, L) - here;
+          stay = min(stands_a, stands_b) >= 0.05 || off_a * off_b <= 0.0 || min(abs(off_a), abs(off_b)) <= 0.01;
+        }
+#endif
+        if (held || stay) {
           ca = here_a;
           cb = here_b;
           ea = 0.0;
@@ -522,9 +591,34 @@ void main() {
           place = true;
         }
       }
+#if ZFG_DF_LATE
+      // The loop test only answers the doubt, so it is read only where the colours have not answered it yet, and B's side only where A's fails.
+      doubt = dis > pc.p.y;
+      if (!doubt && !place && late) {
+#ifdef ZFG_PHASE
+        const vec2 claim = mo;
+#else
+        const vec2 claim = -2.0 * t0;
+#endif
+        const vec2 la = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(0, sc, pa.x, pa.y, guide_a) : full_flow_t(0, sc, pa.x, pa.y);
+        if (length(la - claim) > pc.p.z) {
+          const vec2 lb = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(1, sc, pb.x, pb.y, guide_b) : full_flow_t(1, sc, pb.x, pb.y);
+          doubt = length(lb + claim) > pc.p.z;
+        }
+      }
+#endif
+#if ZFG_DF_BLUNT
+      if (sharp && !place && !doubt) {
+#else
       if (sharp && !place) {
+#endif
+#if defined(ZFG_PHASE) && ZFG_DF_NEAR
+        if (pc.p.w < 0.5) ca = real_sharp5(0, pa.x, pa.y);
+        else cb = real_sharp5(1, pb.x, pb.y);
+#else
         ca = real_sharp5(0, pa.x, pa.y);
         cb = real_sharp5(1, pb.x, pb.y);
+#endif
       }
     } else {
     if (sharp) {  // the five-tap form: as sharp as the nine-tap one on the clips (gow_1x HF/GT 0.505 against 0.504), 9 fetches instead of 13
@@ -599,7 +693,10 @@ void main() {
     float t = clamp((wsm - 0.05) / 0.25, 0.0, 1.0);
     sp = mix(bw, splat, t);
   }
-  bool doubt = dis > pc.p.y || min(ea, eb) > pc.p.z;
+#if ZFG_DF_LATE
+  if (!late)
+#endif
+  doubt = dis > pc.p.y || min(ea, eb) > pc.p.z;
 #if defined(ZFG_DF_FLOW_OUT) && ZFG_DF_FLOW_OUT > 0 && defined(ZFG_PHASE)
   // lab only (CMake ZEROFG_DF_FLOW_OUT, the bubble): the motion read at this pixel as the picture, 0.5 + v / 256 in R and G, no cleanup.
   // 1: F01 as the phase form reads it (full_flow_m 0), 2: F10 (full_flow_m 1), 3: the phase motion mo.

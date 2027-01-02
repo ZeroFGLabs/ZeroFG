@@ -199,7 +199,8 @@ ZeroFGMainSurfaceEgress::ZeroFGMainSurfaceEgress(
     VkSurfaceKHR surface, VkExtent2D extent, VkFormat format,
     uint32_t slot_count, bool elevated_priority, bool apocalypse_guard,
     bool free_output, bool vsync_quantizer, bool vsync_tight_reach,
-    bool vsync_retire, std::function<void()> wake_owner)
+    bool vsync_retire, bool vsync_measured,
+    std::function<void()> wake_owner)
     : device_(device),
       producer_(producer),
       surface_(surface),
@@ -217,7 +218,8 @@ ZeroFGMainSurfaceEgress::ZeroFGMainSurfaceEgress(
       vsync_quantizer_(vsync_quantizer && timing_available_),
       tight_reach_(vsync_tight_reach),
       vsync_retire_(vsync_retire && free_output && vsync_quantizer &&
-                    timing_available_) {
+                    timing_available_),
+      vsync_measured_(vsync_measured) {
   counters_.timing_available = timing_available_;
   counters_.vsync_retire = vsync_retire_;
   counters_.apocalypse_guard = apocalypse_guard_;
@@ -776,15 +778,27 @@ void ZeroFGMainSurfaceEgress::Serve() {
       DropUnpresented(superseded[i], true);
     }
     superseded_count = 0;
-    if (vsync_retire_ && RetireBehindSynthetic(request)) {
+    uint64_t measured_period_ns = 0;
+    const bool measured = MeasuredPhase(request, measured_period_ns);
+    if (measured != vsync_measured_active_) {
+      vsync_measured_active_ = measured;
+      ResetVsyncNeed();
+    }
+    if (measured ? RetireMeasured(request, measured_period_ns)
+                 : vsync_retire_ && RetireBehindSynthetic(request)) {
       DropUnpresented(request, true);
       continue;
     }
-    if (vsync_retire_ && YieldToReal(request)) {
+    // Judged on the lattice too: a late output's ready time is not its tick.
+    Request judged = request;
+    if (measured) {
+      judged.desired_present_ns = judged.lattice_target_ns;
+    }
+    if (vsync_retire_ && YieldToReal(judged)) {
       DropUnpresented(request, true);
       continue;
     }
-    if (vsync_retire_ && DrainBacklog(request)) {
+    if (vsync_retire_ && DrainBacklog(judged)) {
       DropUnpresented(request, true);
       continue;
     }
@@ -1089,14 +1103,25 @@ bool ZeroFGMainSurfaceEgress::ServeRequest(const Request& request,
         apocalypse_guard_ ? ShapeDesiredPresent(request, EgressMonotonicTimeNs())
                           : request.desired_present_ns;
     context.assigned_vsync_ns = 0;
+    context.lattice_target_ns = 0;
     last_quantize_tight_only_ = false;
     if (vsync_quantizer_) {
+      // Not when the guard moved the output off its target.
+      uint64_t period_ns = 0;
+      const bool measured =
+          present_time.desiredPresentTime == request.desired_present_ns &&
+          MeasuredPhase(request, period_ns);
+      if (measured) {
+        present_time.desiredPresentTime = request.lattice_target_ns;
+        context.lattice_target_ns = request.lattice_target_ns;
+      }
       const uint64_t shadow_previous_slot_ns = vsync_last_slot_ns_;
       const uint64_t shadow_offset_before = vsync_offset_periods_;
       const uint64_t shadow_target_ns = present_time.desiredPresentTime;
       present_time.desiredPresentTime =
           QuantizeToVsync(present_time.desiredPresentTime,
-                          EgressMonotonicTimeNs(), context.assigned_vsync_ns);
+                          EgressMonotonicTimeNs(), context.assigned_vsync_ns,
+                          measured);
       if (request.synthetic && context.assigned_vsync_ns) {
         Request judged = request;
         judged.desired_present_ns = shadow_target_ns;
@@ -1198,6 +1223,7 @@ bool ZeroFGMainSurfaceEgress::ServeRequest(const Request& request,
     record.present_ns = present_ns;
     record.ready_ns = 0;
     record.assigned_vsync_ns = context.assigned_vsync_ns;
+    record.measured = context.lattice_target_ns != 0;
     record.tight_only = last_quantize_tight_only_;
     if (request.desired_present_ns) {
       present_call_vs_desired_ns_.Add(BiasSigned(
@@ -1645,7 +1671,8 @@ void ZeroFGMainSurfaceEgress::ObservePresentCall(uint64_t call_ns,
 
 uint64_t ZeroFGMainSurfaceEgress::QuantizeToVsync(uint64_t target_ns,
                                                  uint64_t now_ns,
-                                                 uint64_t& assigned_ns) {
+                                                 uint64_t& assigned_ns,
+                                                 bool measured) {
   assigned_ns = 0;
   last_quantize_tight_only_ = false;
   uint64_t period_ns = 0;
@@ -1674,6 +1701,7 @@ uint64_t ZeroFGMainSurfaceEgress::QuantizeToVsync(uint64_t target_ns,
     // again on the first present.
     vsync_offset_periods_ = 0;
     vsync_last_slot_ns_ = 0;
+    ResetVsyncNeed();
   }
   vsync_lattice_period_ns_ = period_ns;
   const uint64_t anchor_ns = vsync_anchor_ns_;
@@ -1723,7 +1751,13 @@ uint64_t ZeroFGMainSurfaceEgress::QuantizeToVsync(uint64_t target_ns,
     slot_ns = vsync_last_slot_ns_ + period_ns;
     refused = true;
   }
-  if (slot_ns + period_ns / 2 < reach_ns) {
+  if (measured) {
+    // The phase belongs to RetireMeasured; an output that cannot make its
+    // vsync moves alone, to the first one it can.
+    if (slot_ns + period_ns / 2 < sum_reach_ns) {
+      slot_ns = sum_reach_ns;
+    }
+  } else if (slot_ns + period_ns / 2 < reach_ns) {
     // Not reachable: the phase moves forward (future-only) to the first
     // vsync the copy can make, and stays there.
     const uint64_t periods =
@@ -1745,10 +1779,12 @@ uint64_t ZeroFGMainSurfaceEgress::QuantizeToVsync(uint64_t target_ns,
     // A lattice far ahead of now is not a phase any more: start over.
     vsync_offset_periods_ = 0;
     vsync_last_slot_ns_ = 0;
+    ResetVsyncNeed();
     return target_ns;
   }
   vsync_last_slot_ns_ = slot_ns;
-  last_quantize_tight_only_ = tight && slot_ns + period_ns / 2 < sum_reach_ns;
+  last_quantize_tight_only_ =
+      tight && !measured && slot_ns + period_ns / 2 < sum_reach_ns;
   assigned_ns = slot_ns;
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1975,6 +2011,9 @@ void ZeroFGMainSurfaceEgress::PollCopyCompletions() {
 #endif
     context.in_flight = false;
     const uint64_t now_ns = EgressMonotonicTimeNs();
+    if (context.presented && context.lattice_target_ns) {
+      ObserveVsyncNeed(context.lattice_target_ns, now_ns);
+    }
     {
       std::lock_guard<std::mutex> lock(stats_mutex_);
       ++counters_.copies_completed;
@@ -2143,6 +2182,9 @@ void ZeroFGMainSurfaceEgress::MaybePollTimings(bool force) {
         ++counters_.vsync_hit;
         hit_queue_before_vsync_ns_.Add(queue_before_ns);
       }
+      if (record->measured) {
+        ObserveVsyncQueue(record->present_ns, late);
+      }
       // zerofg_vsync_tight_reach answers only for the presents it placed
       // earlier than the sum would have: counting every late present switched
       // it off in the first 30-40 s of a session, at loads (2026-10-17).
@@ -2272,6 +2314,157 @@ void ZeroFGMainSurfaceEgress::ObserveRealLatency(const TimingRecord& record,
   latency_batch_.shown_last_ns = actual_ns;
   latency_batch_.samples_ns[latency_batch_.samples++] =
       actual_ns - record.issue_time_ns;
+}
+
+bool ZeroFGMainSurfaceEgress::MeasuredPhase(const Request& request,
+                                            uint64_t& period_ns) {
+  if (!vsync_measured_ || !vsync_retire_ || !request.lattice_target_ns ||
+      !request.output_quantum_ns || limiter_period_ns_ || !vsync_anchor_ns_) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    period_ns = counters_.refresh_cycle_now_ns;
+  }
+  // One output per refresh; under 19/20 YieldToReal answers (over capacity).
+  return period_ns && request.output_quantum_ns * 20 >= period_ns * 19 &&
+         request.output_quantum_ns * 8 <= period_ns * 9;
+}
+
+void ZeroFGMainSurfaceEgress::ResetVsyncNeed() {
+  vsync_need_count_ = 0;
+  vsync_need_next_ = 0;
+  vsync_need_hold_ = 0;
+  vsync_queue_behind_ = 0;
+}
+
+void ZeroFGMainSurfaceEgress::ObserveVsyncQueue(uint64_t present_ns,
+                                                bool behind) {
+  // An image queued before the drop still carries the refresh it took back.
+  if (!vsync_measured_active_ || present_ns <= vsync_queue_drained_ns_) {
+    return;
+  }
+  if (behind) {
+    ++vsync_queue_behind_;
+  } else {
+    vsync_queue_behind_ = 0;
+    if (++vsync_queue_clean_ >= kVsyncQueueRelapse) {
+      vsync_queue_wait_ = kVsyncQueueWaitMin;
+    }
+  }
+}
+
+bool ZeroFGMainSurfaceEgress::DrainVsyncQueue(uint64_t now_ns) {
+  if (vsync_queue_behind_ < vsync_queue_wait_) {
+    return false;
+  }
+  vsync_queue_wait_ = vsync_queue_clean_ < kVsyncQueueRelapse
+                          ? std::min(vsync_queue_wait_ * 2, kVsyncQueueWaitMax)
+                          : kVsyncQueueWaitMin;
+  vsync_queue_behind_ = 0;
+  vsync_queue_clean_ = 0;
+  vsync_queue_drained_ns_ = now_ns;
+  ++vsync_queue_drains_;
+  return true;
+}
+
+void ZeroFGMainSurfaceEgress::ObserveVsyncNeed(uint64_t lattice_target_ns,
+                                               uint64_t ready_ns) {
+  const uint64_t period_ns = grid_period_ns_.load(std::memory_order_relaxed);
+  if (!vsync_measured_active_ || !period_ns) {
+    return;
+  }
+  const int64_t need_ns = int64_t(ready_ns + period_ns + kVsyncLatchMarginNs) -
+                          int64_t(lattice_target_ns);
+  // Past every phase there is, the lattice is what is behind (the game was
+  // paused or stalled): a phase learned from it would outlive the recovery.
+  if (need_ns > int64_t((kVsyncNeedMaxPeriods + 1) * period_ns)) {
+    return;
+  }
+  vsync_need_ns_[vsync_need_next_] = need_ns;
+  vsync_need_next_ = (vsync_need_next_ + 1) % kVsyncNeedWindow;
+  vsync_need_count_ = std::min(vsync_need_count_ + 1, kVsyncNeedWindow);
+  if (vsync_need_hold_) {
+    --vsync_need_hold_;
+  }
+}
+
+uint32_t ZeroFGMainSurfaceEgress::VsyncNeedMisses(uint32_t last,
+                                                  int64_t room_ns) const {
+  uint32_t misses = 0;
+  for (uint32_t i = 1; i <= std::min(last, vsync_need_count_); ++i) {
+    misses += vsync_need_ns_[(vsync_need_next_ + kVsyncNeedWindow - i) %
+                             kVsyncNeedWindow] > room_ns;
+  }
+  return misses;
+}
+
+bool ZeroFGMainSurfaceEgress::RetireMeasured(const Request& request,
+                                             uint64_t period_ns) {
+  const uint64_t anchor_ns = vsync_anchor_ns_;
+  const auto vsync_at_or_after = [anchor_ns, period_ns](uint64_t t) {
+    if (t <= anchor_ns) {
+      return anchor_ns - (anchor_ns - t) / period_ns * period_ns;
+    }
+    return anchor_ns + (t - anchor_ns + period_ns - 1) / period_ns * period_ns;
+  };
+  // From the target to the vsync a phase of k refreshes gives it. The panel
+  // and the lattice slide past each other, so the past needs are judged
+  // against this output's own room, not against the rooms they had.
+  const uint64_t own_ns = vsync_at_or_after(request.lattice_target_ns);
+  const auto room_ns = [&](uint64_t offset) {
+    return int64_t(own_ns + offset * period_ns) -
+           int64_t(request.lattice_target_ns);
+  };
+  bool raised = false;
+  while (vsync_offset_periods_ < kVsyncNeedMaxPeriods &&
+         VsyncNeedMisses(kVsyncNeedRecent, room_ns(vsync_offset_periods_)) >=
+             kVsyncNeedRaise) {
+    ++vsync_offset_periods_;
+    raised = true;
+  }
+  if (raised) {
+    vsync_need_hold_ = kVsyncNeedHold;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    ++counters_.vsync_phase_reanchor;
+  }
+  if (!request.synthetic || !vsync_last_slot_ns_) {
+    return false;
+  }
+  bool lowered = false;
+  if (vsync_offset_periods_ && !vsync_need_hold_ &&
+      vsync_need_count_ >= kVsyncNeedArm &&
+      VsyncNeedMisses(kVsyncNeedWindow, room_ns(vsync_offset_periods_ - 1)) *
+              1000 <=
+          kVsyncNeedLowerPermille * vsync_need_count_) {
+    --vsync_offset_periods_;
+    vsync_need_hold_ = kVsyncNeedHold;
+    lowered = true;
+  }
+  const uint64_t offset_ns = vsync_offset_periods_ * period_ns;
+  if (own_ns + offset_ns >= vsync_last_slot_ns_ + period_ns / 2) {
+    if (!DrainVsyncQueue(EgressMonotonicTimeNs())) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    ++counters_.vsync_retired;
+    return true;
+  }
+  // Its vsync is the previous present's (the phase just fell, or that one was
+  // late). Shown in the next vsync it would take the next output's; dropped
+  // unless that one is free.
+  if (!lowered && vsync_at_or_after(request.lattice_target_ns +
+                                    request.output_quantum_ns) +
+                          offset_ns >
+                      vsync_last_slot_ns_ + period_ns + period_ns / 2) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(stats_mutex_);
+  ++counters_.vsync_retired;
+  if (!lowered) {
+    ++counters_.vsync_retired_unpushed;
+  }
+  return true;
 }
 
 bool ZeroFGMainSurfaceEgress::YieldToReal(const Request& request) {
@@ -2501,13 +2694,16 @@ void ZeroFGMainSurfaceEgress::LogSummary(
       shadow_lattice_ns_.empty()
           ? std::string("age split not measured")
           : fmt::format("age split p50: issue->target {:.1f}, target->vsync {:.1f}, vsync->shown {:.1f} ms; "
-                        "quantizer offset {} vsync(s), {} pushed, {} absorbed, {} refused, {} S retired{}; "
+                        "quantizer offset {} vsync(s), {} pushed, {} absorbed, {} refused, {} S retired{}{} ({} for a standing queue, {} needs); "
                         "backlog drained {} Real(s) + {} S; {} S yielded to their Real; "
                         "{} S cut by the reserve; tripwire {} trip(s), {} S held; "
                         "vsync snap {} of {} reanchors",
                         median_ms(shadow_lattice_ns_), median_ms(shadow_quantizer_ns_),
                         median_ms(shadow_display_ns_), vsync_offset_periods_, reanchor, absorbed, refused,
                         retired, vsync_retire_ ? "" : " (retire off)",
+                        vsync_measured_active_ ? " (measured)" : "",
+                        vsync_queue_drains_ - shadow_last_queue_drains_,
+                        vsync_need_count_,
                         backlog_drained_real_ - shadow_last_drained_real_,
                         backlog_drained_synthetic_ - shadow_last_drained_synthetic_,
                         yielded_synthetic_ - shadow_last_yielded_,
@@ -2517,6 +2713,7 @@ void ZeroFGMainSurfaceEgress::LogSummary(
                         shadow_snaps_ - shadow_last_snaps_,
                         (shadow_snaps_ - shadow_last_snaps_) +
                             (shadow_snaps_skipped_ - shadow_last_snaps_skipped_));
+  shadow_last_queue_drains_ = vsync_queue_drains_;
   shadow_last_yielded_ = yielded_synthetic_;
   shadow_last_reserved_ = reserved_synthetic_;
   shadow_last_trips_ = trips_;

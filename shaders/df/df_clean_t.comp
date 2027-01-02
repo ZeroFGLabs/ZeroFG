@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 // df: the compact cleanup, one pass. The final pass wrote the middle picture as A2B10G10R10 words with the doubt indicator in bit 30 (midw); one
 // TILE x TILE group loads its (TILE + 8)^2 neighbourhood once (clamped to the picture, as the buffer form's reads), sums the indicator over 9 x 9 in
-// shared memory (rows, then columns) and blends the doubtful pixels into their 5 x 5 box: the same arithmetic as df_dens + df_clean on 10-bit
+// shared memory (rows, then columns; the 5 x 5 colour box the same way, in whole 10-bit steps) and blends the doubtful pixels into their 5 x 5 box: the same arithmetic as df_dens + df_clean on 10-bit
 // colour, with 8 bytes of traffic per pixel instead of about 50. ZFG_DF_TILE: 16 (the default) or 8 (a quarter of the shared memory per group,
 // for GPUs whose occupancy it limits).
 // pc.a = (W, H, the cleanup (0 none, 1 the box, 2 the Real B, 3 half of each), 0), pc.b = (the flow's scale, the phase x 1000, 0, 0) for the halo
@@ -15,8 +15,13 @@ layout(local_size_x = ZFG_DF_TILE, local_size_y = ZFG_DF_TILE) in;
 
 const uint TL = ZFG_DF_TILE, TB = ZFG_DF_TILE + 8, THREADS = ZFG_DF_TILE * ZFG_DF_TILE;
 shared uint tile[TB][TB];
-shared float rows[TB][TL];
+// Per row and output column: x = R | G << 16, y = B | the doubts << 16. The colours over 5 (13 bits each), the doubts over 9; the sums of five
+// rows (colours) and nine rows (doubts) still fit their 16 bits.
+shared uvec2 rows[TB][TL];
 
+uint doubt(uint w) { return (w >> 30) & 1u; }
+uvec2 steps(uint w) { return uvec2((w & 1023u) | (((w >> 10) & 1023u) << 16), (w >> 20) & 1023u); }   // the colour as rows[] sums it
+uvec2 votes(uint bits) { return uvec2(0u, uint(bitCount(bits)) << 16); }
 vec3 dec(uint w) { return vec3(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u)) / 1023.0; }
 
 // 1.2.1 (DF_PRODUCT_OPTS 512): the occlusion halo disguised as the background's own motion; df_halo.comp decides per 4 x 4 block whether it
@@ -55,11 +60,18 @@ void main() {
     tile[k / TB][k % TB] = midw[p.y * W + p.x];
   }
   barrier();
-  for (uint k = li; k < TB * TL; k += THREADS) {
-    uint ty = k / TL, tx = k % TL;
-    float s = 0.0;
-    for (uint i = 0u; i < 9u; ++i) s += float((tile[ty][tx + i] >> 30) & 1u);
-    rows[ty][tx] = s;
+  // One invocation sums four neighbouring columns of a row: their windows overlap, so 12 reads give four sums where one column alone takes 9.
+  for (uint k = li; k < TB * (TL / 4u); k += THREADS) {
+    const uint ty = k / (TL / 4u), tx = (k % (TL / 4u)) * 4u;
+    const uint q0 = tile[ty][tx], q1 = tile[ty][tx + 1u], q2 = tile[ty][tx + 2u], q3 = tile[ty][tx + 3u], q4 = tile[ty][tx + 4u], q5 = tile[ty][tx + 5u],
+               q6 = tile[ty][tx + 6u], q7 = tile[ty][tx + 7u], q8 = tile[ty][tx + 8u], q9 = tile[ty][tx + 9u], qa = tile[ty][tx + 10u], qb = tile[ty][tx + 11u];
+    const uint m = doubt(q0) | (doubt(q1) << 1) | (doubt(q2) << 2) | (doubt(q3) << 3) | (doubt(q4) << 4) | (doubt(q5) << 5) | (doubt(q6) << 6) |
+                   (doubt(q7) << 7) | (doubt(q8) << 8) | (doubt(q9) << 9) | (doubt(qa) << 10) | (doubt(qb) << 11);
+    const uvec2 c3 = steps(q3), c7 = steps(q7), c8 = steps(q8), mid = steps(q5) + steps(q6), left = steps(q4) + mid;
+    rows[ty][tx] = steps(q2) + c3 + left + votes(m & 511u);
+    rows[ty][tx + 1u] = c3 + left + c7 + votes(m & 1022u);
+    rows[ty][tx + 2u] = left + c7 + c8 + votes(m & 2044u);
+    rows[ty][tx + 3u] = mid + c7 + c8 + steps(q9) + votes(m & 4088u);
   }
   barrier();
   int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
@@ -67,8 +79,9 @@ void main() {
   if (p.x >= W || p.y >= H) return;
   vec3 c = dec(tile[ly + 4][lx + 4]);
   if (pc.a.z != 0) {
-    float d = 0.0;
-    for (int j = 0; j < 9; ++j) d += rows[ly + j][lx];
+    uvec2 box = uvec2(0u);
+    for (int j = 2; j <= 6; ++j) box += rows[ly + j][lx];
+    const float d = float((box.y + rows[ly][lx].y + rows[ly + 1][lx].y + rows[ly + 7][lx].y + rows[ly + 8][lx].y) >> 16);
     float r = smoothstep(pc.p.x, pc.p.y, d / 81.0);
 #ifdef ZFG_DF_IMAGE_OUT
     // The product's listed cleanup follows final_opts 2048: that pass already
@@ -91,9 +104,7 @@ void main() {
           for (int k = 2; k <= 6; ++k) { vec3 q = dec(tile[ly + j][lx + k]); lo = min(lo, q); hi = max(hi, q); }
         s = clamp(s, lo, hi);
       } else if (pc.a.z != 2) {
-        for (int j = 2; j <= 6; ++j)
-          for (int k = 2; k <= 6; ++k) s += dec(tile[ly + j][lx + k]);
-        s /= 25.0;
+        s = vec3(float(box.x & 0xffffu), float(box.x >> 16), float(box.y & 0xffffu)) / (25.0 * 1023.0);
       }
       if (pc.a.z >= 2) {
         vec3 rb = texelFetch(realB, p, 0).rgb;

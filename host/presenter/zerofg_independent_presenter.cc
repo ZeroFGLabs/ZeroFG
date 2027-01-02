@@ -3163,7 +3163,7 @@ struct ZeroFGIndependentPresenter::Impl {
         // quantizer's lead (35-75 ms, Arkham 2026-10-07), so it stays off.
         /*apocalypse_guard=*/false, cvars::zerofg_free_output,
         cvars::zerofg_vsync_quantizer, cvars::zerofg_vsync_tight_reach,
-        cvars::zerofg_vsync_retire,
+        cvars::zerofg_vsync_retire, cvars::zerofg_vsync_measured,
         [egress_bridge]() { SignalPresenterWake(egress_bridge); });
     const bool egress_started = egress->Start();
     if (egress_started) {
@@ -8776,11 +8776,13 @@ struct ZeroFGIndependentPresenter::Impl {
   // back, and the reanchors' lead stayed (the wells). Asked at B's acceptance, before the pair's S exist: should the pair
   // (A, B) span N - 1 ticks (N - 2 S, phases k / (N - 1); at x2 a real-only pair, B at A + ld*O)? Yes while the smallest
   // lead of the last kMfgLeadSamples committed Reals, less one tick for each shortened pair not yet committed, keeps the
-  // phase cushion, a tick and max(half a tick, 8 ms) for the Source's jitter; every other pair at most. Every N-reading site
+  // phase cushion, a tick and kMfgShortMarginNs for the Source's jitter; every other pair at most. Every N-reading site
   // takes the S's own N or A's, so B and every later output land one tick earlier. Reals are never dropped; an S that is not
   // made is never owed (the Always-S contract covers the S a pair has).
   // tools/pacing_sim (zerofg-depth testbed), Gears-like Source, 10 min: x4 120 / x3 90 / x2 60 wells in 109-117 of 117
   // windows -> 0 (p50 77-87 ms, p99 93-112 ms), with the head anchor.
+  // The margin was max(half a tick, 8 ms): Gears at x4 stood 10-14 ms past the cushion for minutes, always under it (2026-12-30).
+  // 2 ms in the simulator: up to 6 ms less on steady Sources (Gears x4 0.3-2.5), erratic ones unchanged, 0.1-0.3 % more late Reals.
   bool MfgShortPairWanted() {
     if (!cvars::zerofg_mfg_tick_retire || !MfgOneRefreshPerOutput() || !operating_latency_ns ||
         mfg_lead_sample_count < kMfgLeadSamples) {
@@ -8797,7 +8799,7 @@ struct ZeroFGIndependentPresenter::Impl {
     const int64_t quantum_ns = int64_t(stable_output_quantum_ns);
     lead_ns -= int64_t(mfg_short_pending_count) * quantum_ns;
     const int64_t cushion_ns = std::max<int64_t>(quantum_ns / kPhaseRecoveryLagQuantumDivisor, kPhaseRecoveryLagMinimumNs);
-    const int64_t needed_ns = cushion_ns + quantum_ns + std::max<int64_t>(quantum_ns / 2, 8000000);
+    const int64_t needed_ns = cushion_ns + quantum_ns + kMfgShortMarginNs;
     return lead_ns >= needed_ns;
   }
 
@@ -11350,6 +11352,31 @@ struct ZeroFGIndependentPresenter::Impl {
         lag_due = std::max(newer_ns, older_ns) < lag_limit_ns;
         lead_ns = std::min(newer_ns, older_ns);
         lead_due = lead_ns > 2 * cushion_ns;
+      }
+    }
+    // The Source jumped (a pause, a long stall): the last kPhaseRecoveryJump-
+    // Issues commits all over two pairs behind and not catching up. The window
+    // above took 92 Reals to see 2.2 s (Gears 2026-12-30), and every S was
+    // asked in the past meanwhile.
+    if (!lag_due && phase_recovery_sample_count >= kPhaseRecoveryJumpIssues) {
+      const int64_t jump_limit_ns = -2 * int64_t(lattice_period_ns);
+      int64_t newest_ns = 0;
+      int64_t oldest_ns = 0;
+      bool jumped = true;
+      for (uint32_t k = 0; k < kPhaseRecoveryJumpIssues && jumped; ++k) {
+        const uint32_t slot =
+            (phase_recovery_sample_next + kPhaseRecoveryWindow - 1 - k) %
+            kPhaseRecoveryWindow;
+        oldest_ns = phase_recovery_sample_excess_ns[slot];
+        if (!k) {
+          newest_ns = oldest_ns;
+        }
+        jumped = phase_recovery_sample_epoch[slot] == semantic_epoch_origin_ns &&
+                 oldest_ns < jump_limit_ns;
+      }
+      if (jumped && newest_ns - oldest_ns < quantum_ns) {
+        lag_due = true;
+        lag_median_ns = newest_ns;
       }
     }
 
@@ -15524,9 +15551,25 @@ struct ZeroFGIndependentPresenter::Impl {
       return;
     }
     const uint64_t refresh_ns = main_surface_egress->RefreshCycleNs();
-    if (!refresh_ns || stable_output_quantum_ns <= refresh_ns + refresh_ns / 8) {
+    if (!refresh_ns) {
+      return;
+    }
+    if (stable_output_quantum_ns <= refresh_ns + refresh_ns / 8) {
       // No vsync to gain inside one output quantum. (There the lead drains
       // semantically: zerofg_mfg_tick_retire's short pairs, MfgShortPairWanted.)
+      // An advance learned at two refreshes or more per output (the display
+      // back from 60 to 120 Hz, x2 for a moment before x4) is handed back, one
+      // refresh an output: left in place it asked every output 8 to 42 ms
+      // before it could exist, until the next such moment (Gears x4
+      // 2026-12-30: 48-69 of 90 generated a second for 40 s).
+      if (presentation_advance_ns) {
+        presentation_advance_ns -= std::min(presentation_advance_ns, refresh_ns);
+        presentation_advance_outputs_since = 0;
+        presentation_advance_late_streak = 0;
+        presentation_advance_below_streak = 0;
+        presentation_advance_up_streak = 0;
+        ++presentation_advance_steps_down;
+      }
       return;
     }
     const int64_t band_ns = int64_t(refresh_ns) * 2;
@@ -16738,6 +16781,7 @@ struct ZeroFGIndependentPresenter::Impl {
     request.latency_mode = latency_mode;
     request.latency_generation = generation;
     request.desired_present_ns = present_not_before_ns;
+    request.lattice_target_ns = PresentationTargetNs(logical);
     request.output_quantum_ns = logical.candidate.semantic_output_quantum_ns;
     // Shadow reservation (egress, observation only): where this pair's Real B
     // is due after a Synthetic, and the operated depth D.
@@ -20071,6 +20115,7 @@ struct ZeroFGIndependentPresenter::Impl {
   // pair rests, the pairs shortened (real-only ones among them).
   uint64_t mfg_drain_head_anchor_total = 0;
   static constexpr uint32_t kMfgLeadSamples = 4;
+  static constexpr int64_t kMfgShortMarginNs = 2000000;
   std::array<int64_t, kMfgLeadSamples> mfg_lead_samples = {};
   uint32_t mfg_lead_sample_count = 0;
   uint32_t mfg_lead_sample_next = 0;
@@ -20149,6 +20194,7 @@ struct ZeroFGIndependentPresenter::Impl {
   // D's own swings and Source stalls: a drain or a re-placement every 2-4 s.
   static constexpr uint64_t kPhaseRecoveryPhaseWindowNs = 4000000000ull;
   static constexpr uint32_t kPhaseRecoveryPhaseMinIssues = 64;
+  static constexpr uint32_t kPhaseRecoveryJumpIssues = 6;
   static constexpr int64_t kPhaseRecoveryLagQuantumDivisor = 4;
   static constexpr int64_t kPhaseRecoveryLagMinimumNs = 2000000;
   static constexpr uint32_t kPhaseRecoveryFrequencyIssues = 8;

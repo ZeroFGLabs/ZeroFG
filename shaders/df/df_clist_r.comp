@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// df: the tiles of 16 x 16 pixels the repair's clean-up has to touch, each with what it needs to know. What is in doubt comes as counts, one per 8 x 8 block
+// (df_final_r.comp), and the clean-up takes how much of what is around a pixel is in doubt bilinearly from them: over a tile the most that gives is at
+// one of sixteen places (the tile's edges and the middles of its own blocks), so a tile is listed where one of them passes the bar, and nowhere else.
+// An entry is four words, a row of the 4 x 4 blocks around the tile in each (its own four and one more on every side, 6 bits a count), and in their top
+// bytes the tile's place, x and y, and which of the sixteen have a doubt (bit 4 of DF_OPTS: a picture of more than 256 tiles a side, its place in two
+// bytes each and no mask). A tile whose own four blocks have none has nothing to draw. pc.a = (W, H, the words from one picture's to the next one's, 0), pc.p.x = the share of doubts from which the clean-up acts.
+#include "df_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 25) buffer AllBuf { uint all_words[]; };   // CleanBuf once more, whole: each picture of the pair has one of its own in it, pc.a.z words on
+
+void main() {
+  const int tw = (pc.a.x + 15) / 16, th = (pc.a.y + 15) / 16;
+  const uint mine = gl_GlobalInvocationID.z * uint(pc.a.z), words = mine + 16u;
+  if (gl_GlobalInvocationID.xy == uvec2(0u)) {   // the count is the indirect X itself: never written here
+    all_words[mine + 1u] = 1u;
+    all_words[mine + 2u] = 1u;
+    all_words[mine + 3u] = 0u;
+  }
+  const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (q.x >= tw || q.y >= th) return;
+  const ivec2 last = (pc.a.xy + 7) / 8 - 1;   // beyond the picture, the last block inside again
+  uint n[16];
+  for (int k = 0; k < 16; ++k) {
+    const ivec2 b = clamp(2 * q - 1 + ivec2(k & 3, k >> 2), ivec2(0), last);
+    n[k] = min((all_words[words + uint((b.y >> 1) * tw + (b.x >> 1))] >> (8 * ((b.x & 1) | ((b.y & 1) << 1)))) & 255u, 63u);
+  }
+  vec4 rows[4];
+  for (int j = 0; j < 4; ++j)
+    rows[j] = vec4(0.5 * float(n[4 * j] + n[4 * j + 1]), float(n[4 * j + 1]), float(n[4 * j + 2]), 0.5 * float(n[4 * j + 2] + n[4 * j + 3]));
+  const vec4 most = max(max(0.5 * (rows[0] + rows[1]), rows[1]), max(rows[2], 0.5 * (rows[2] + rows[3])));
+  if (max(max(most.x, most.y), max(most.z, most.w)) <= 64.0 * pc.p.x) return;
+  uint has = 0u;
+  for (int k = 0; k < 16; ++k) has |= (n[k] != 0u ? 1u : 0u) << k;
+  if ((has & 0x660u) == 0u) return;
+  const uint at = 4u * (uint(tw * th + 3) / 4u + atomicAdd(all_words[mine], 1u));   // the entries start at whole vectors after the counts
+  const bool wide = (DF_OPTS & 4) != 0;
+  const uint place[4] = uint[4](uint(q.x) & 255u, wide ? uint(q.x) >> 8 : has & 255u, uint(q.y) & 255u, wide ? uint(q.y) >> 8 : has >> 8);
+  for (int j = 0; j < 4; ++j) all_words[words + at + uint(j)] = n[4 * j] | (n[4 * j + 1] << 6) | (n[4 * j + 2] << 12) | (n[4 * j + 3] << 18) | (place[j] << 24);
+}

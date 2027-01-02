@@ -20,7 +20,7 @@ never submits, never waits and never presents.
 include(FetchContent)
 FetchContent_Declare(zerofg
   GIT_REPOSITORY https://github.com/ZeroFGLabs/ZeroFG.git
-  GIT_TAG v1.3.0)
+  GIT_TAG v1.4.0)
 FetchContent_MakeAvailable(zerofg)
 target_link_libraries(my_host PRIVATE zerofg::zerofg)
 ```
@@ -52,8 +52,14 @@ if (!zerofg) {
 ```
 
 If creation or `Resize` fails with `Backend::kAuto`, create it once more with
-`Backend::kCompat`: the portable form uses no optional feature. Both produce the
-same logical result.
+`Backend::kCompat`: the portable form uses no optional feature, and
+both draw the same picture.
+
+The first `Create` and `Resize` compile the shaders. A host that keeps a
+pipeline cache can lend it: `info.vulkan.pipeline_cache` is called right before
+each pipeline is made and returns the cache to use on that device, or
+`VK_NULL_HANDLE`. The host keeps it alive and lets no other thread use it
+meanwhile.
 
 ## 2. Describe what you enabled
 
@@ -65,9 +71,7 @@ what the hardware could do. Fill in what you actually enabled:
 | `effective_api_version` | ≥ `VK_API_VERSION_1_3` | the device's API version (bounded by your instance's) |
 | `synchronization2_enabled` | yes | `VkPhysicalDeviceVulkan13Features::synchronization2` you enabled |
 | `shader_storage_image_extended_formats_enabled` | yes | `VkPhysicalDeviceFeatures` you enabled |
-| `shader_float16_enabled` | optional: half-precision resolve | `VkPhysicalDeviceVulkan12Features::shaderFloat16` you enabled |
-| `subgroup_size`, `subgroup_min_size`, `subgroup_max_size`, `subgroup_supported_operations`, `subgroup_supported_stages` | optional: the subgroup fine pass (64-wide subgroups with arithmetic, ballot and shuffle in compute) | `VkPhysicalDeviceSubgroupProperties`, `VkPhysicalDeviceSubgroupSizeControlProperties` |
-| `filter_cubic_enabled` | optional: hardware cubic colour | `VK_EXT_filter_cubic` / `VK_IMG_filter_cubic` you enabled |
+| `subgroup_size`, `subgroup_min_size`, `subgroup_max_size`, `subgroup_supported_operations`, `subgroup_supported_stages` | optional, and worth filling in: without them the engine takes the slower portable form (it wants 8 lanes or more, with shuffle, vote and ballot in compute) | `VkPhysicalDeviceSubgroupProperties`, `VkPhysicalDeviceSubgroupSizeControlProperties` |
 
 Leave everything else at its default.
 
@@ -129,6 +133,19 @@ the layout you declared.
   (`frame_context_count` at least N + 1 for xN), and keep both real frames
   alive until the last one completes. The calls after the first only record
   what depends on the phase.
+- **x3 and x4 at once.** Cheaper: give the pictures of
+  a pair in one call. They are the same pictures, and all complete together, so
+  ask for them when the first one is due and keep the others until theirs.
+
+  ```cpp
+  const float phases[] = {0.25f, 0.5f, 0.75f};
+  status = zerofg->Interpolate(command_buffer, frame_context_index,
+                               previous, current, phases, outputs, 3);
+  ```
+
+  `PicturesTogether()` says how many go in one pass at this size and in these
+  formats; where it is 1, ask for the first picture alone. Once the engine has
+  recorded a pair, submit it: its memory of the pair has moved on.
 - **Frame contexts.** `frame_context_index` picks one of the
   `frame_context_count` independent sets of working resources. Do not reuse an
   index until the submission that last used it has completed on the GPU. With

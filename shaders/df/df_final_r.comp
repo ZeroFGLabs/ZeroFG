@@ -1,0 +1,325 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifndef ZFG_NO_WAVES
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
+// df: the picture between A and B before the clean-up, as the engine makes it (df_final.comp is the form without the motion repair, for the internal DenseFlowSource).
+// Every motion here is from A to B, in pixels of the picture; t is the picture's time, 0 at A and 1 at B.
+//
+// The flow says how each pixel of A and of B moves, not how what is seen here at t does. The claim is what the two flows say at this pixel, and mostly
+// it is right. Where its two samples differ, something else may be here: the motions of what the two samples landed on are tried too, and beside an edge
+// the slowest and the fastest motion around (df_ends.comp). All tried pictures are mixed by how well their two samples match.
+//
+// Written: the picture; per 8 x 8 block how many of its pixels are in doubt (a byte each in the tile's word, for the clean-up's list and its blur); and
+// where a block has a doubt, the picture again, for that blur to read. Each is counted and decided once per wave, not once per pixel (ZFG_NO_WAVES, for
+// Backend::kCompat: once per pixel, and every pixel is written twice; the same picture).
+//
+// pc.a = (W, H, 1, a flow texel in pixels, a power of two), pc.b = (the flow's size, where the cells of df_ends.comp start in flow[]), pc.c.x = where the
+// pyramid has A and its scale, pc.p = (0, the luma two samples may differ by, the pixels a loop may miss by, t in the phase form).
+//
+// On the Adreno 840 the pass is bound by its sums: every one costs the same, a root or a division eight times that but beside them, a wait nothing, and a
+// read of a small image nothing up to about sixteen a pixel. So: every place a read needs is the pixel's own plus a motion times a constant, one sum a
+// coordinate; no division of whole numbers; squares where a root would only be compared; and a store's own clamp instead of one before it.
+#define DF_REAL_SIZE(T) ivec2(pc.a.x, pc.a.y)
+#define DF_FLOW_SIZE(T) ivec2(pc.b.x, pc.b.y)
+#include "df_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 15, rgb10_a2) uniform writeonly image2D middle_image;   // the picture before the clean-up (df_clean_r.comp)
+
+#ifdef ZFG_PICTURES
+// Two or three pictures of one pair in one pass (x3, x4; DF_DIR says how many): what does not depend on the time is read once. pc.p.w, pc.p.x and pc.c.y
+// are their times (the last one's bits), pc.a.z the words from one picture's counts to the next one's.
+layout(binding = 16, rgb10_a2) uniform writeonly image2D middle_image1;
+layout(binding = 17, rgb10_a2) uniform writeonly image2D middle_image2;
+#ifdef ZFG_DF_RGBA8
+layout(binding = 18, rgba8) uniform writeonly image2D out_image1;
+layout(binding = 21, rgba8) uniform writeonly image2D out_image2;
+#else
+layout(binding = 18, rgb10_a2) uniform writeonly image2D out_image1;
+layout(binding = 21, rgb10_a2) uniform writeonly image2D out_image2;
+#endif
+// The same times as constants of the program, where they are the usual ones (0: it reads the pushed ones).
+layout(constant_id = 3) const float DF_TIME0 = 0.0;
+layout(constant_id = 4) const float DF_TIME1 = 0.0;
+layout(constant_id = 5) const float DF_TIME2 = 0.0;
+float time_of(int k) {
+  return k == 0 ? (DF_TIME0 > 0.0 ? DF_TIME0 : pc.p.w) : k == 1 ? (DF_TIME0 > 0.0 ? DF_TIME1 : pc.p.x) : (DF_TIME0 > 0.0 ? DF_TIME2 : intBitsToFloat(pc.c.y));
+}
+float g_time;
+vec4 g_m0, g_m1;
+vec2 g_ends;
+#define PHASE g_time
+#define STORE(IMAGE, VALUE) { if (k == 0) imageStore(IMAGE, ivec2(xy), VALUE); else if (k == 1) imageStore(IMAGE##1, ivec2(xy), VALUE); else imageStore(IMAGE##2, ivec2(xy), VALUE); }
+#define WORD(I) c_words[uint(k * pc.a.z) + (I)]
+#else
+#define STORE(IMAGE, VALUE) imageStore(IMAGE, ivec2(xy), VALUE)
+#define WORD(I) c_words[I]
+#ifdef ZFG_PHASE
+#define PHASE pc.p.w
+#else
+#define PHASE 0.5
+#endif
+#endif
+const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+const float kDiffer = 0.02;      // the claim's two samples differ by this much (of 1): other motions are tried
+const float kFloor = 0.05;       // added to a trial's difference: under it two matches are alike
+const float kOneSide = 12.0 / 255.0;  // one Real alone is shown only where the two samples differ by more
+const float kAlone = 0.2;        // the difference that the world's sample alone counts as, where the other one is a letter of the HUD
+const float kCarries = 12.0;     // pixels a pair: a motion that carries what is here well away from it
+const float kNear = 0.03;        // a motion this near to the claim, in its lengths, is the claim
+const float kSharp = 2.0, kStandsOut = 0.1;
+const float kSpread = 10.0 / 255.0;   // what the tries would draw spreads by more: a doubt
+
+float most_of(vec3 d) { return max(d.r, max(d.g, d.b)); }
+float square(vec2 v) { return dot(v, v); }
+vec3 real_a(vec2 uv) { return textureLod(realA, uv, 0.0).rgb; }
+vec3 real_b(vec2 uv) { return textureLod(realB, uv, 0.0).rgb; }
+
+// B's share where one Real alone sees what is here, or -1: it moves as claimed and only its own Real sees it, and the other sample landed on something
+// else. The mark (the flow image's a, df_fill.comp and df_vote.comp) is 0 where only its own Real sees the place. miss: how far each sample's own motion is
+// from the claim; ia, ib: is each sample inside the picture.
+float one_side(float mark_a, float mark_b, float miss_a, float miss_b, bool ia, bool ib, float l) {
+  const float t = PHASE;
+  const float ga = 1.0 - smoothstep(0.5, 2.0, miss_a / l), gb = 1.0 - smoothstep(0.5, 2.0, miss_b / l);
+  const float sa = clamp(4.0 * mark_a - 1.0, 0.0, 1.0), sb = clamp(4.0 * mark_b - 1.0, 0.0, 1.0);
+  const float oa = ia ? ga * (1.0 - sa) * (ib ? sb * (1.0 - gb) : 1.0) : 0.0;
+  const float ob = ib ? gb * (1.0 - sb) * (ia ? sa * (1.0 - ga) : 1.0) : 0.0;
+  return max(oa, ob) > 0.02 ? clamp(t + ob * (1.0 - t) - oa * t, 0.0, 1.0) : -1.0;
+}
+
+// The sums of the pictures tried so far, of the luma their two samples differ by (0..255), of the squares of the green they would draw and of their weights;
+// the best weight and its motion.
+struct Tried {
+  vec3 colour;
+  float gap, squares, sum, top;
+  vec2 best;
+};
+void add_try(vec2 v, float prior, vec3 a, vec3 b, inout Tried r) {
+  const vec3 d = a - b;
+  const float k = most_of(abs(d)) + kFloor, w = prior / (k * k);
+  const vec3 picture = mix(a, b, PHASE);
+  r.colour += w * picture;
+  r.gap += w * dot(d, 255.0 * kLuma);
+  r.squares += w * picture.g * picture.g;
+  r.sum += w;
+  if (w > r.top) {
+    r.top = w;
+    r.best = v;
+  }
+}
+
+#ifdef ZFG_PICTURES
+void picture(int k) {
+  const uvec2 xy = gl_GlobalInvocationID.xy, size = uvec2(pc.a.xy);
+#else
+void main() {
+  const uvec2 xy = gl_GlobalInvocationID.xy, size = uvec2(pc.a.xy);
+  if (xy.x >= size.x || xy.y >= size.y) return;
+  if ((DF_OPTS & 8192) != 0 && c_cut != 0) {   // a scene cut has no middle
+    imageStore(out_image, ivec2(xy), vec4(texelFetch(realB, ivec2(xy), 0).rgb, 1.0));
+    return;
+  }
+#endif
+  const float t = PHASE, sc = float(pc.a.w);
+  // The same for every pixel: from pixels to a place in a Real and in a flow, and how a motion moves both.
+  const vec2 to = 1.0 / vec2(size), tof = 1.0 / (sc * vec2(pc.b.xy)), ta = -t * to, tb = (1.0 - t) * to, fa = -t * tof, fb = (1.0 - t) * tof;
+  const vec2 at = vec2(xy), uv = at * to + 0.5 * to, uf = at * tof + (0.5 * sc) * tof;
+
+  // The claim: the two flows at this pixel, the nearer Real's weighing more. The cell's two motions go out with them: they are asked only further on.
+#ifdef ZFG_PICTURES
+  const vec4 m0 = g_m0, m1 = g_m1;
+  const vec2 ends = g_ends;
+#else
+  const vec4 m0 = textureLod(flowT0, uf, 0.0), m1 = textureLod(flowT1, uf, 0.0);
+  const uvec2 cell = xy >> uint(findMSB(pc.a.w));
+  const vec2 ends = flow[uint(pc.b.z) + cell.y * uint(pc.b.x) + cell.x];
+#endif
+  vec2 v = (sc * (1.0 - t)) * m0.xy - (sc * t) * m1.xy;
+  const float hud = m0.z;            // what of this place is the HUD's (df_vote.comp)
+  const float reach = max(abs(v.x), abs(v.y));
+  const bool calm = reach < 0.125;   // nothing moves here: the pixels in place, which no kernel can sharpen
+  if (calm) v = vec2(0.0);
+  // Short of a letter's mark, a pixel is the HUD's only where its motion does not explain it: what goes along with it is the world's, however still it
+  // looks here. Asked now, for these reads go out beside the claim's own.
+  float held = 1.0;
+  if (hud > 0.0 && hud < 1.01 && reach > kCarries) {
+    const vec3 gone = abs(texelFetch(realA, ivec2(xy), 0).rgb - real_b(uv + v * to)), came = abs(texelFetch(realB, ivec2(xy), 0).rgb - real_a(uv - v * to));
+    held = smoothstep(0.02, 0.08, min(most_of(gone), most_of(came)));
+  }
+
+  vec3 c;
+  bool doubt;          // the two samples show different things: the clean-up's business
+  bool lost = false;   // so is this: no sample moves as claimed where it landed
+  {
+    const vec3 a = real_a(uv + v * ta), b = real_b(uv + v * tb), d = a - b;
+    const vec4 ra = textureLod(flowT0, uf + v * fa, 0.0), rb = textureLod(flowT1, uf + v * fb, 0.0);   // how each sample itself moves
+    const bool from_a = t <= 0.5;   // the nearer Real
+    // What a bilinear read lost comes back from the pyramid's half-size luma (binomial 1 2 1, its texel x on the pixel 2 x): one read of a small image where
+    // a kernel on the Real takes four. pc.c.x: bit 0, the pyramid's bank that holds A; above it, the picture's pixels to one of the flow's Reals.
+    const float scale = float(pc.c.x >> 1);
+    const vec2 near = at + (from_a ? -t : 1.0 - t) * v, half_size = vec2(textureSize(texA, 0)), us = near / (2.0 * scale * half_size) + 0.5 / half_size;
+    const float soft = ((pc.c.x ^ (from_a ? 0 : 1)) & 1) != 0 ? textureLod(texB, us, 0.0).r : textureLod(texA, us, 0.0).r;
+    float gap = dot(d, 255.0 * kLuma), off = most_of(abs(d));
+    c = a - t * d;
+    doubt = abs(gap) > pc.p.y;
+    if (!calm) {
+      bool sharp = !doubt && reach < 48.0;   // above 48 pixels a pair the picture carries its own motion blur
+      bool others = false, try_a = false, try_b = false, border = false;
+      vec2 va = sc * ra.xy, vb = -sc * rb.xy;
+      const float miss_a = square(va - v), miss_b = square(vb - v), far = pc.p.z * pc.p.z;
+      lost = min(miss_a, miss_b) > far;
+      if (off >= kDiffer) {
+        const float length2 = square(v);
+        border = min(m0.w, m1.w) <= 0.998 && floatBitsToUint(ends.y) != 0u;   // two motions well apart meet in this cell
+        float side = -1.0;
+        if (min(ra.w, rb.w) < 0.5) {
+          const vec2 last = vec2(size - 1u), pa = at - t * v, pb = pa + v;
+          side = one_side(ra.w, rb.w, sqrt(miss_a), sqrt(miss_b), clamp(pa, vec2(0.0), last) == pa, clamp(pb, vec2(0.0), last) == pb, max(3.0, 0.1 * sqrt(length2)));
+        }
+        // One sample landed on a letter of the HUD (its mark, df_vote.comp, and the pixel is the same in place in the other Real), the other on the world
+        // that goes by behind it: the claim's picture is the world's sample alone, and the place itself is the other try, for the letter may be here too.
+        const bool on_a = ra.z > 1.0, on_b = rb.z > 1.0;
+        bool letter = false;
+        if (on_a != on_b) {
+          const vec3 still = on_a ? real_b(uv + v * ta) : real_a(uv + v * tb);
+          if (most_of(abs((on_a ? a : b) - still)) < 0.5 * off) {
+            letter = true;
+            c = on_a ? b : a;
+            gap = 0.0;
+            off = min(off, kAlone);
+            side = -1.0;
+            if (on_a) va = vec2(0.0); else vb = vec2(0.0);
+          }
+        }
+        if (side < 0.0) {
+          const float nearby = max(1.0, (kNear * kNear) * length2);
+          try_a = (letter && on_a) || miss_a > nearby;
+          try_b = (letter && on_b) || miss_b > nearby;
+          if (try_a && try_b && square(va - vb) < max(1.0, 0.0025 * length2)) {   // both landed on one motion: once is enough
+            va = 0.5 * (va + vb);
+            try_b = false;
+          }
+          if (letter) border = false;   // the slowest motion around is the place, the fastest the world's: both are tried already
+          others = try_a || try_b || border;
+        } else if (off > kOneSide) {
+          c = mix(a, b, side);
+          sharp = false;
+        }
+      }
+      if (others) {
+        Tried r;
+        {
+          const float k = off + kFloor;
+          r.sum = (border ? 0.25 : 1.0) / (k * k);   // beside an edge the claim is a mean of two motions, a motion nobody has
+          r.colour = r.sum * c;
+          r.gap = r.sum * gap;
+          r.squares = r.colour.g * c.g;
+          r.top = r.sum;
+          r.best = v;
+        }
+        if (try_a || try_b) {
+          const bool two = try_a && try_b;
+          const vec2 one = try_a ? va : vb;
+          const vec3 a1 = real_a(uv + one * ta), b1 = real_b(uv + one * tb);
+          vec3 a2 = vec3(0.0), b2 = vec3(0.0);
+          if (two) {
+            a2 = real_a(uv + vb * ta);
+            b2 = real_b(uv + vb * tb);
+          }
+          add_try(one, 1.0, a1, b1, r);
+          if (two) add_try(vb, 1.0, a2, b2, r);
+        }
+        if (border) {   // each weighs by how much of what is around moves its way too: where the claim, their mean, lies between the two
+          const vec2 slow = unpackHalf2x16(floatBitsToUint(ends.x)), fast = unpackHalf2x16(floatBitsToUint(ends.y)), span = fast - slow;
+          const float n = 2.0 - 2.0 * clamp(dot(v - slow, span) / square(span), 0.0, 1.0);
+          const vec3 a1 = real_a(uv + slow * ta), b1 = real_b(uv + slow * tb), a2 = real_a(uv + fast * ta), b2 = real_b(uv + fast * tb);
+          add_try(slow, 1.0 / (2.3 - n), a1, b1, r);
+          add_try(fast, 1.0 / (n + 0.3), a2, b2, r);
+        }
+        c = r.colour / r.sum;
+        // Two tries may each match well and still show two things, one dark and one light: their mean is neither, and it changes from pixel to pixel with their
+        // weights. So the spread of what they would draw is a doubt as well. Of green, most of the luma: the same picture as from the luma, for fewer sums.
+        doubt = abs(r.gap) > pc.p.y * r.sum || r.squares > (c.g * c.g + kSpread * kSpread) * r.sum;
+        // The best one is asked what the claim was: does either sample move so where it landed?
+        lost = min(square(sc * textureLod(flowT0, uf + r.best * fa, 0.0).xy - r.best), square(sc * textureLod(flowT1, uf + r.best * fb, 0.0).xy + r.best)) > far;
+      } else if (sharp && !lost) {
+        // Both samples show the same thing: the detail the bilinear reads lost is given back whole from the nearer one. The half-size luma falls short of
+        // it by (1/4 + 2 g (1 - g)) of the second difference on each axis, g the read's place between its texels, and the bilinear read lost f (1 - f) / 2
+        // of it. The more a place stands out, the smaller the share it gets: a hard edge is sharp already, and more would draw a halo. As much fine
+        // detail as Catmull-Rom's four reads give (within 1 % on nine games), at the same PSNR.
+        const vec2 f = fract(near), g = fract(near / (2.0 * scale)), i = f - f * f, j = g - g * g;
+        const float share = kSharp * 0.5 * (i.x + i.y) / ((0.5 + 2.0 * (j.x + j.y)) * scale * scale), e = dot(from_a ? a : b, kLuma) - soft / 255.0;
+        c += share * e / (1.0 + abs(e) / kStandsOut);
+      }
+    }
+  }
+
+  // Kept once more only for the clean-up's blur, which leaves a block without a doubt alone (a group in more waves than one cannot tell: it writes them).
+  // The two bits left say how much of the HUD's share holds, in thirds.
+#ifdef ZFG_NO_WAVES
+  STORE(middle_image, vec4(c, hud > 0.0 ? held : 0.0));
+  if (doubt || lost) atomicAdd(WORD((xy.y >> 4) * ((size.x + 15u) >> 4) + (xy.x >> 4)), 1u << ((xy.x & 8u) | ((xy.y & 8u) << 1)));
+#else
+  const bool some = subgroupAny(doubt || lost);
+  if (some || gl_NumSubgroups > 1u) STORE(middle_image, vec4(c, hud > 0.0 ? held : 0.0));
+  uint many = 0u;
+  if (some) {   // the group is one 8 x 8 quarter of its 16 x 16 tile: a byte of the tile's word, at most 64, no carry
+    many = subgroupBallotBitCount(subgroupBallot(doubt || lost));
+    if (subgroupElect()) atomicAdd(WORD((xy.y >> 4) * ((size.x + 15u) >> 4) + (xy.x >> 4)), many << ((xy.x & 8u) | ((xy.y & 8u) << 1)));
+  }
+
+  // The clean-up writes every pixel of a block that it lists, and this many doubts put the block's tile on its list whatever is beside it (df_clist_r.comp:
+  // more than 64 kCleanLow).
+  if (many >= 20u) return;
+#endif
+
+  // The HUD stands where it is, whatever moves behind it: towards the plain mean of the Reals by its share of this pixel.
+  if (hud > 0.0 && !calm) {   // calm: that mean already
+    const vec3 a = texelFetch(realA, ivec2(xy), 0).rgb, b = texelFetch(realB, ivec2(xy), 0).rgb;
+    c += held * hud_share(abs(a - b), hud) * (0.5 * (a + b) - c);
+  }
+  STORE(out_image, vec4(c, 1.0));
+}
+
+#ifdef ZFG_PICTURES
+void main() {
+  const uvec2 xy = gl_GlobalInvocationID.xy, size = uvec2(pc.a.xy);
+  if (xy.x >= size.x || xy.y >= size.y) return;
+  if ((DF_OPTS & 8192) != 0 && c_cut != 0) {   // a scene cut has no middle
+    const vec4 after = vec4(texelFetch(realB, ivec2(xy), 0).rgb, 1.0);
+    for (int k = 0; k < DF_DIR; ++k) STORE(out_image, after)
+    return;
+  }
+  const float sc = float(pc.a.w);
+  const vec2 tof = 1.0 / (sc * vec2(pc.b.xy)), uf = vec2(xy) * tof + (0.5 * sc) * tof;
+  const uvec2 cell = xy >> uint(findMSB(pc.a.w));
+  g_m0 = textureLod(flowT0, uf, 0.0);
+  g_m1 = textureLod(flowT1, uf, 0.0);
+  // A wave in which nothing moves: the pixels in place, read once for all the pictures; the long road draws the same. Asked before the cell's read, which
+  // then costs these waves nothing. In the forms of one picture it does not pay: less to save, and 1 % of a pair lost wherever things move.
+  const vec2 most = max(abs(g_m0.xy), abs(g_m1.xy));
+  if (subgroupAll(sc * max(most.x, most.y) < 0.125)) {
+    const vec3 a = texelFetch(realA, ivec2(xy), 0).rgb, d = a - texelFetch(realB, ivec2(xy), 0).rgb;
+    const bool doubt = abs(dot(d, 255.0 * kLuma)) > pc.p.y, some = subgroupAny(doubt);
+    const uint many = some ? subgroupBallotBitCount(subgroupBallot(doubt)) : 0u;
+    const bool counts = some && subgroupElect();
+    for (int k = 0; k < DF_DIR; ++k) {
+      const vec3 c = a - time_of(k) * d;
+      if (some || gl_NumSubgroups > 1u) STORE(middle_image, vec4(c, g_m0.z > 0.0 ? 1.0 : 0.0));
+      if (counts) atomicAdd(WORD((xy.y >> 4) * ((size.x + 15u) >> 4) + (xy.x >> 4)), many << ((xy.x & 8u) | ((xy.y & 8u) << 1)));
+      if (many < 20u) STORE(out_image, vec4(c, 1.0));
+    }
+    return;
+  }
+  g_ends = flow[uint(pc.b.z) + cell.y * uint(pc.b.x) + cell.x];
+  g_time = time_of(0);
+  picture(0);
+  g_time = time_of(1);
+  picture(1);
+  if (DF_DIR > 2) {
+    g_time = time_of(2);
+    picture(2);
+  }
+}
+#endif

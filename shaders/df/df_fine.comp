@@ -1,0 +1,220 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifndef ZFG_NO_WAVES
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
+#extension GL_EXT_control_flow_attributes : require   // [[unroll]]: see df_patch_r.comp
+// The fine look of the motion repair, once per pair and direction, right after the finest level's densification. The search's patch
+// covers 32 x 32 pixels of a 720p picture. A forearm is thinner than that, and the world that rushes by behind it decided its patches. A block is 4 x 4
+// texels of the flow (16 x 16 pixels): where the four patches over it match badly, one patch of the block's own size, on the next finer level, solves it
+// again, from the motions the search found over it and beside it, from standing still and from what the last pair had there. Each texel then takes what
+// its block, the block on its side, the one on its upper or lower side and the search say: their mean where they agree, else the one nearest to the
+// others, each counted by how well it matches there.
+// Eight blocks a wave of 64 (4 x 2 of them), a patch in eight lanes as in df_patch_r.comp; a wave with nothing to solve ends at once.
+// ZFG_NO_WAVES: the same numbers without subgroup operations (Backend::kCompat): the group stands for the wave of 64, its exchanges in shared memory.
+// pc.a = (the finer level's w, h, 0, 0), pc.b = (the search's patches x, y, blocks x, y), pc.c.z: realB holds what the
+// last pair had on its B, this pair's A (df_fill.comp).
+#define DF_LEVEL_SIZE(T) ivec2(pc.a.x, pc.a.y)
+#define DF_FLOW_RW
+#include "df_common.glsl"
+layout(local_size_x = 64) in;
+
+// A block is solved again where its patches miss by more than this many grey levels a pixel, more the faster the slowest motion there is: what rushes by
+// is blurred and changes from one Real to the next, and gains next to nothing (627,200 blocks of eleven scenes: a third of the waves keep 93 % of the gain).
+#define MISS_BAR 3.0
+#define MISS_PER_TEXEL 0.5
+#define STEPS 2
+#define SLOW 8.0         // the finer level's pixels a pair
+#define SLOW_STEPS 3
+#define SEARCH_SHARE 0.25   // how much the search's own answer counts against a new one
+
+#ifdef ZFG_NO_WAVES
+#define LANE gl_LocalInvocationIndex
+#define LANES 64u
+shared vec4 s_lanes[64];
+vec4 sum_group(vec4 v) {
+  const uint i = LANE & ~7u;
+  s_lanes[LANE] = v;
+  barrier();
+  const vec4 r = ((s_lanes[i] + s_lanes[i + 1u]) + (s_lanes[i + 2u] + s_lanes[i + 3u])) + ((s_lanes[i + 4u] + s_lanes[i + 5u]) + (s_lanes[i + 6u] + s_lanes[i + 7u]));
+  barrier();
+  return r;
+}
+vec2 sum_group(vec2 v) { return sum_group(vec4(v, 0.0, 0.0)).xy; }
+vec3 sum_group(vec3 v) { return sum_group(vec4(v, 0.0)).xyz; }
+bool any_lane(bool v) {   // the eight lanes of a block know the same
+  s_lanes[LANE].x = v ? 1.0 : 0.0;
+  barrier();
+  float r = 0.0;
+  for (uint i = 0u; i < 64u; i += 8u) r += s_lanes[i].x;
+  barrier();
+  return r > 0.0;
+}
+#define ANY(X) any_lane(X)
+#else
+#define LANE gl_SubgroupInvocationID
+#define LANES gl_SubgroupSize
+#define SUM_GROUP(T) T sum_group(T v) { v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u); v += subgroupShuffleXor(v, 4u); return v; }
+SUM_GROUP(vec2)
+SUM_GROUP(vec3)
+SUM_GROUP(vec4)
+#define ANY(X) subgroupAny(X)
+#endif
+
+const bool kOnB = DF_DIR != 0, kOther = DF_DIR == 0;   // the patch lies on this Real, and is looked for in the other
+#define READ(P) (kOther ? textureLod(texB, P, 0.0).r : textureLod(texA, P, 0.0).r)
+
+void main() {
+  const int nx = pc.b.x, ny = pc.b.y, w = pc.a.x, h = pc.a.y, count = nx * ny, first = count * DF_DIR, waves_x = (pc.b.z + 3) / 4;
+  const uint lane = LANE & 7u;
+  const int own = int(gl_LocalInvocationID.x >> 3), wave = int(gl_WorkGroupID.x), wave_y = int((float(wave) + 0.5) * (1.0 / float(waves_x)));
+  const ivec2 at_block = ivec2(4 * (wave - wave_y * waves_x) + (own & 3), 2 * wave_y + (own >> 2));
+  const bool live = at_block.x < pc.b.z && at_block.y < pc.b.w;
+  const ivec2 B = live ? at_block : ivec2(0);
+  // The four patches over the block, their motions (texels a pair) and how well they match (grey levels a pixel).
+  const int at_x = clamp(B.x, 1, nx - 1), at_y = clamp(B.y, 1, ny - 1), p0 = first + (at_y - 1) * nx + at_x - 1, p2 = p0 + nx;
+  const vec2 s0 = pflow[2 * count + p0], s1 = pflow[2 * count + p0 + 1], s2 = pflow[2 * count + p2], s3 = pflow[2 * count + p2 + 1];
+  const vec4 miss = vec4(s0.x, s1.x, s2.x, s3.x);
+  // They grow and turn (df_patch_r.comp): each one's motion is taken where the block is, and the block grows as the one that matches best.
+#define GROWN(S) (unpackHalf2x16(floatBitsToUint(S.y)) - 1.0)
+#define MOVES(U, J, D) (U + vec2(J.x * D.x - J.y * D.y, J.y * D.x + J.x * D.y))
+  const vec2 j0 = GROWN(s0), j1 = GROWN(s1), j2 = GROWN(s2), j3 = GROWN(s3), mid = vec2(4 * B + 2) - vec2(4 * at_x, 4 * at_y);
+  const vec2 q0 = MOVES(pflow[p0], j0, mid), q1 = MOVES(pflow[p0 + 1], j1, (mid - vec2(4.0, 0.0)));
+  const vec2 q2 = MOVES(pflow[p2], j2, (mid - vec2(0.0, 4.0))), q3 = MOVES(pflow[p2 + 1], j3, (mid - 4.0));
+  const float least = min(min(miss.x, miss.y), min(miss.z, miss.w));
+  const vec2 grown = miss.x == least ? j0 : miss.y == least ? j1 : miss.z == least ? j2 : j3;
+  const vec2 px = 1.0 / vec2(w, h);
+  const int x0 = min(8 * B.x, w - 8), y0 = min(8 * B.y, h - 8);
+  // What the last pair had there (realB: df_fill.comp).
+  const vec2 last = pc.c.z != 0 ? textureLod(realB, (vec2(x0, y0) + 4.0) * px, 0.0).rg : vec2(0.0);
+  const float mean_miss = 0.25 * (miss.x + miss.y + miss.z + miss.w), over_bar = mean_miss - MISS_BAR;
+  float slowest = min(min(dot(q0, q0), dot(q1, q1)), min(dot(q2, q2), dot(q3, q3)));
+  if (pc.c.z != 0) slowest = min(slowest, dot(last, last));
+  const bool solve = live && over_bar > 0.0 && over_bar * over_bar > (MISS_PER_TEXEL * MISS_PER_TEXEL) * slowest;
+  if (!ANY(solve)) return;
+
+  // The lane's 4 x 2 pixels and their central differences (six gathers, as in df_patch_r.comp).
+  const vec2 o = vec2(x0 + 4 * int(lane & 1u), y0 + 2 * int(lane >> 1)) * px, corner = o + 0.5 * px;
+  vec4 g0, g1, g2, g3, g4, g5;
+#define GATHER_BLOCK(TEX) \
+  g0 = textureGather(TEX, o); g1 = textureGather(TEX, o + vec2(2.0, 0.0) * px); g2 = textureGather(TEX, o + vec2(4.0, 0.0) * px); \
+  g3 = textureGather(TEX, o + vec2(0.0, 2.0) * px); g4 = textureGather(TEX, o + vec2(2.0, 2.0) * px); g5 = textureGather(TEX, o + vec2(4.0, 2.0) * px);
+  if (kOnB) { GATHER_BLOCK(texB) } else { GATHER_BLOCK(texA) }
+  const vec4 t0 = vec4(g0.y, g1.xy, g2.x), t1 = vec4(g3.z, g4.wz, g5.w);   // its two rows
+  vec4 ax0 = 0.5 * (vec4(g1.xy, g2.xy) - vec4(g0.xy, g1.xy)), ax1 = 0.5 * (vec4(g4.wz, g5.wz) - vec4(g3.wz, g4.wz));
+  vec4 ay0 = 0.5 * (t1 - vec4(g0.z, g1.wz, g2.w)), ay1 = 0.5 * (vec4(g3.y, g4.xy, g5.x) - t0);
+#define ADD8(A, B) (A.x + A.y + A.z + A.w + B.x + B.y + B.z + B.w)
+#define DOT8(A, B, C, D) (dot(A, C) + dot(B, D))
+  const vec2 m = sum_group(vec2(ADD8(ax0, ax1), ADD8(ay0, ay1))) * (1.0 / 64.0);
+  ax0 -= m.x; ax1 -= m.x; ay0 -= m.y; ay1 -= m.y;
+  const vec3 hs = sum_group(vec3(DOT8(ax0, ax1, ax0, ax1), DOT8(ax0, ax1, ay0, ay1), DOT8(ay0, ay1, ay0, ay1)));
+  const float det = hs.x * hs.z - hs.y * hs.y;
+  const vec3 inv = det > 1e-3 ? vec3(hs.z, -hs.y, hs.x) / det : vec3(0.0);
+
+#define STEP(X, Y) vec2(float(X) * px.x, float(Y) * px.y)
+  // A pixel to the right is gx, one down gy, the lane's own first pixel gc: a patch that grows by J.x and turns by J.y.
+  vec2 gx, gy, gc;
+#define GROW(J) { \
+    const vec2 off = corner / px - 4.0 - vec2(x0, y0); \
+    gx = vec2(1.0 + J.x, J.y) * px; gy = vec2(-J.y, 1.0 + J.x) * px; \
+    gc = corner + vec2(J.x * off.x - J.y * off.y, J.y * off.x + J.x * off.y) * px; \
+  }
+#define ROW0(P) (vec4(READ(P), READ(P + gx), READ(P + 2.0 * gx), READ(P + 3.0 * gx)) - t0)
+#define ROW1(P) (vec4(READ(P + gy), READ(P + gy + gx), READ(P + gy + 2.0 * gx), READ(P + gy + 3.0 * gx)) - t1)
+  // The starts, two at a time, each on one pixel of four with its mean taken off: the best, and the best of the slow ones.
+  vec2 u = vec2(0.0), slow = vec2(0.0);
+  float best = 1e30, best_slow = 1e30;
+#define TAKE(V, C) { \
+    if (C < best) { best = C; u = V; } \
+    if (C < best_slow && dot(V, V) < SLOW * SLOW) { best_slow = C; slow = V; } \
+  }
+#define STARTS(P, Q) { \
+    const vec2 v0 = P, v1 = Q, c0 = corner + v0 * px, c1 = corner + v1 * px; \
+    const vec4 e = vec4(READ(c0), READ(c0 + STEP(2, 1)), READ(c1), READ(c1 + STEP(2, 1))) - vec4(t0.x, t1.z, t0.x, t1.z); \
+    const vec4 s = sum_group(vec4(e.x + e.y, e.x * e.x + e.y * e.y, e.z + e.w, e.z * e.z + e.w * e.w)); \
+    const vec2 k = s.yw - s.xz * s.xz * (1.0 / 16.0); \
+    TAKE(v0, k.x) TAKE(v1, k.y) \
+  }
+  STARTS(vec2(0.0), 2.0 * q0) STARTS(2.0 * q1, 2.0 * q2) STARTS(2.0 * q3, last * (DF_DIR == 0 ? -2.0 : 2.0))
+  // One patch further on each side.
+  STARTS(2.0 * pflow[first + (at_y - 1) * nx + max(at_x - 2, 0)], 2.0 * pflow[first + at_y * nx + min(at_x + 1, nx - 1)])
+  STARTS(2.0 * pflow[first + max(at_y - 2, 0) * nx + at_x], 2.0 * pflow[first + min(at_y + 1, ny - 1) * nx + at_x - 1])
+
+  // Gauss-Newton from START, COUNT steps within REACH pixels; what matched best on the way is the ANSWER, and LOW its cost.
+#define SOLVE(START, COUNT, REACH, ANSWER, LOW) { \
+    const vec2 lowest = START - REACH, highest = START + REACH; \
+    vec2 v = START; \
+    [[unroll]] for (int it = 0; it <= COUNT; ++it) { \
+      const vec2 c = gc + v * px; \
+      const vec4 e0 = ROW0(c), e1 = ROW1(c); \
+      const vec4 s = sum_group(vec4(DOT8(ax0, ax1, e0, e1), DOT8(ay0, ay1, e0, e1), ADD8(e0, e1), DOT8(e0, e1, e0, e1))); \
+      const float cost = s.w - s.z * s.z * (1.0 / 64.0); \
+      if (cost < LOW) { LOW = cost; ANSWER = v; } \
+      v = clamp(v - vec2(inv.x * s.x + inv.y * s.y, inv.y * s.x + inv.z * s.y), lowest, highest); \
+    } \
+  }
+  const vec2 u0 = u;
+  float low = 1e30;
+  const vec2 j = dot(u0, u0) > 0.0 ? grown : vec2(0.0);   // what stands still does not grow
+  GROW(j)
+  SOLVE(u0, STEPS, 16.0, u, low)
+  // What stands nearly still in front of a world that rushes by is a few pixels away from every start, and the world's motion wins the test of the
+  // starts: where the answer still matches badly, the slow one is solved too, and kept where it ends clearly better.
+  const bool again = solve && low > 16.0 * 64.0 && dot(u, u) > SLOW * SLOW;
+  if (ANY(again)) {
+    GROW(vec2(0.0))
+    vec2 z = slow;
+    float z_low = 1e30;
+    SOLVE(slow, SLOW_STEPS, 8.0, z, z_low)
+    if (again && z_low < 0.8 * low) {
+      low = z_low;
+      u = z;
+    }
+  }
+
+  // The blocks of the wave on the texel's side; where the wave ends there, or a narrower one does, there is none. A wave's blocks are 4 x 2: the one
+  // beside is 1 or 3 away in the bits and the one over 4, so three fixed exchanges reach them. One with a computed lane is a loop on Turnip, and cost
+  // more than all ten starts.
+  const int in_wave = int(LANE >> 3), blocks = int(LANES >> 3);
+  const int to_side = (lane & 1u) == 0u ? -1 : 1, to_over = own < 4 ? 4 : -4;
+  const bool has_side = (own & 3) + to_side >= 0 && (own & 3) + to_side <= 3 && in_wave + to_side >= 0 && in_wave + to_side < blocks;
+  const bool has_over = (own < 4) != (lane < 4u) && in_wave + to_over >= 0 && in_wave + to_over < blocks;
+  const vec4 mine = vec4(u, 1.0 / (2.0 + sqrt(max(low * (1.0 / 64.0), 0.0))), solve ? 1.0 : 0.0);
+#ifdef ZFG_NO_WAVES
+  s_lanes[LANE] = mine;
+  barrier();
+  const vec4 by_1 = s_lanes[LANE ^ 8u], by_3 = s_lanes[LANE ^ 24u], by_4 = s_lanes[LANE ^ 32u];
+#else
+  const vec4 by_1 = subgroupShuffleXor(mine, 8u), by_3 = subgroupShuffleXor(mine, 24u), by_4 = subgroupShuffleXor(mine, 32u);
+#endif
+  vec4 side = ((own & 1) == 0) == (to_side > 0) ? by_1 : by_3, over = by_4;
+  if (!has_side) side = vec4(mine.xyz, 0.0);
+  if (!has_over) over = vec4(mine.xyz, 0.0);
+  if (!solve) return;
+  const vec4 said = vec4(mine.z, SEARCH_SHARE / (2.0 + min(min(miss.x, miss.y), min(miss.z, miss.w))), side.z * side.w, over.z * over.w);
+  [[unroll]] for (int t = 0; t < 2; ++t) {   // a lane has two of the block's texels
+    const ivec2 q = 4 * B + ivec2(2 * int(lane & 1u) + t, int(lane >> 1));
+    if (2 * q.x >= w || 2 * q.y >= h) continue;
+    const vec4 texel = DF_DIR == 0 ? imageLoad(flowO0, q) : imageLoad(flowO1, q);   // the search's answer, and the luma there
+    const vec2 was = 2.0 * texel.rg, here = (vec2(2 * q) + 1.0) * px;
+    const vec4 off = max(abs(vec4(READ(here + u * px), READ(here + was * px), READ(here + side.xy * px), READ(here + over.xy * px)) - texel.b), 1.0);
+    const vec4 k = said / (off * off);
+    vec2 r = (k.x * u + k.y * was + k.z * side.xy + k.w * over.xy) / (k.x + k.y + k.z + k.w);
+#define OFF(U) dot(U - r, U - r)
+    if (max(max(OFF(u), OFF(was)), max(side.w * OFF(side.xy), over.w * OFF(over.xy))) > 1.0) {
+      // They do not agree: the weighted median, no mean of two motions.
+#define FAR(A, B) min(distance(A, B), 16.0)
+      const float ab = FAR(u, was), ac = FAR(u, side.xy), ad = FAR(u, over.xy), bc = FAR(was, side.xy), bd = FAR(was, over.xy), cd = FAR(side.xy, over.xy);
+      const float eb = k.x * ab + k.z * bc + k.w * bd;
+      const float ec = side.w > 0.0 ? k.x * ac + k.y * bc + k.w * cd : 1e30, ed = over.w > 0.0 ? k.x * ad + k.y * bd + k.z * cd : 1e30;
+      float far = k.y * ab + k.z * ac + k.w * ad;
+      r = u;
+      if (eb < far) { far = eb; r = was; }
+      if (ec < far) { far = ec; r = side.xy; }
+      if (ed < far) r = over.xy;
+    }
+    const vec4 now = vec4(0.5 * r, texel.b, 0.0);
+    if (DF_DIR == 0) imageStore(flowO0, q, now); else imageStore(flowO1, q, now);
+  }
+}

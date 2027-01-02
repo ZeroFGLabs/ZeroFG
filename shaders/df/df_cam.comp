@@ -5,6 +5,8 @@
 // search won). One workgroup per whole-pixel shift (dx, dy) of the coarsest level within +-DF_CAM_R: the mean absolute luma difference of
 // A against B shifted, over the overlap; the smallest wins through one atomicMax on (~(cost << 10 | shift index)) into c_pad[0] of the
 // cleanup buffer (zeroed before this pass each pair). pc.a = (w, h). The textures of the set are the coarsest level's.
+// ZFG_DF_REPAIR, the motion repair's form: the same sums, two by two texels a read, and no read at all for a shift whose overlap is too small (the repair
+// finds the HUD without the cells, so every pixel votes): half the time, the same answer.
 #define DF_LEVEL_SIZE(T) ivec2(pc.a.x, pc.a.y)
 #include "df_common.glsl"
 layout(local_size_x = 64) in;
@@ -18,6 +20,18 @@ void main() {
   int w = pc.a.x, h = pc.a.y;
   uint t = gl_LocalInvocationIndex;
   vec2 s = vec2(0.0);
+#ifdef ZFG_DF_REPAIR
+  if (2 * (w - abs(dx)) * (h - abs(dy)) < w * h) return;   // as below, known before a read
+  const int cw = (w + 1) / 2, ch = (h + 1) / 2;
+  for (int p = int(t); p < cw * ch; p += 64) {
+    const ivec2 q = 2 * ivec2(p % cw, p / cw), r = q + ivec2(dx, dy);
+    const vec4 a = textureGather(texA, (vec2(q) + 1.0) / vec2(w, h)), b = textureGather(texB, (vec2(r) + 1.0) / vec2(w, h));
+    const ivec2 low = min(q, r), high = max(q, r);   // a gather gives (0, 1), (1, 1), (1, 0), (0, 0)
+    const bool left = low.x >= 0 && high.x < w, right = low.x + 1 >= 0 && high.x + 1 < w, up = low.y >= 0 && high.y < h, down = low.y + 1 >= 0 && high.y + 1 < h;
+    const vec4 k = vec4(left && down, right && down, right && up, left && up);
+    s += vec2(dot(k, abs(a - b)), dot(k, vec4(1.0)));
+  }
+#else
   for (int p = int(t); p < w * h; p += 64) {
     int x = p % w, y = p / w, x2 = x + dx, y2 = y + dy;
     if (x2 < 0 || y2 < 0 || x2 >= w || y2 >= h) continue;
@@ -25,6 +39,7 @@ void main() {
     const float k = 1.0 - hud_hold(true, x, y, tex_at(false, x, y), pc.a.z, pc.a.w);
     s += k * vec2(abs(tex_at(false, x, y) - tex_at(true, x2, y2)), 1.0);
   }
+#endif
   cam_sum[t] = s;
   barrier();
   for (uint stride = 32u; stride != 0u; stride >>= 1u) {

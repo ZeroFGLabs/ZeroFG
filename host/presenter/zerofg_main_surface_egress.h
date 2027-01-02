@@ -119,6 +119,9 @@ class ZeroFGMainSurfaceEgress {
     // A "not before" time, never a ratchet: FIFO shows at most one image per
     // vertical blank, and the actual time only ever feeds telemetry.
     uint64_t desired_present_ns = 0;
+    // The output's own point on the pacing lattice. desired_present_ns is this
+    // or, when the output was ready late, its ready time.
+    uint64_t lattice_target_ns = 0;
     // The pacing's output quantum for this output (0 before it is armed). The
     // output shaper engages only while it is at least one 60 Hz period.
     uint64_t output_quantum_ns = 0;
@@ -298,6 +301,7 @@ class ZeroFGMainSurfaceEgress {
                           bool elevated_priority, bool apocalypse_guard,
                           bool free_output, bool vsync_quantizer,
                           bool vsync_tight_reach, bool vsync_retire,
+                          bool vsync_measured,
                           std::function<void()> wake_owner);
   ZeroFGMainSurfaceEgress(const ZeroFGMainSurfaceEgress&) = delete;
   ZeroFGMainSurfaceEgress& operator=(const ZeroFGMainSurfaceEgress&) = delete;
@@ -374,6 +378,8 @@ class ZeroFGMainSurfaceEgress {
     uint64_t submit_ns = 0;
     // Vsync quantizer: the vsync this copy's present was given (0: none).
     uint64_t assigned_vsync_ns = 0;
+    // zerofg_vsync_measured: the output's lattice target (0: not measured).
+    uint64_t lattice_target_ns = 0;
   };
 
   struct TimingRecord {
@@ -391,6 +397,8 @@ class ZeroFGMainSurfaceEgress {
     uint64_t assigned_vsync_ns = 0;
     // zerofg_vsync_tight_reach: a vsync only the two-deadline reach allowed.
     bool tight_only = false;
+    // zerofg_vsync_measured placed it.
+    bool measured = false;
   };
 
   // Exact, non-overlapping observation batches. Bounded even if a driver
@@ -458,7 +466,7 @@ class ZeroFGMainSurfaceEgress {
   // desired present time to hand to the compositor and the slot in
   // assigned_ns (0 and the logical target when the lattice is not known yet).
   uint64_t QuantizeToVsync(uint64_t target_ns, uint64_t now_ns,
-                           uint64_t& assigned_ns);
+                           uint64_t& assigned_ns, bool measured);
   // zerofg_vsync_retire (the owner 2026-11-19, the latency wells of x4 at 30
   // on 120 Hz): true when this output is a synthetic whose own vsync the
   // previous present already has while the quantizer's phase is pushed late
@@ -470,6 +478,47 @@ class ZeroFGMainSurfaceEgress {
   // phase became latency for good. A single late S right before its R is
   // still absorbed as before. Reals are never retired.
   bool RetireBehindSynthetic(const Request& request);
+  // zerofg_vsync_measured (2026-12-30): the quantizer's phase from measured
+  // readiness, at one output per refresh (x4 of 30 at 120 Hz), where no free
+  // vsync ever sheds a pushed phase. The rules above took a late output's
+  // ready time for its tick: the tick looked taken, a Synthetic was dropped
+  // and the phase shed, and the next late output pushed it again, ~11 times a
+  // second (Gears x4 2026-12-30: 58 pushed / 58 retired in 5 s, 68-80 of 90
+  // Synthetics shown). Here every output keeps its lattice vsync, and each
+  // finished copy tells how long after its target the output needed. The
+  // phase rises when kVsyncNeedRaise of the last kVsyncNeedRecent would miss
+  // the vsync it gives, and falls when at most kVsyncNeedLowerPermille of the
+  // window would miss the one before; one late output alone costs one
+  // Synthetic, not the phase.
+  // With free vsyncs (fewer outputs than refreshes) the old rules stay: they
+  // shed at no cost there.
+  bool MeasuredPhase(const Request& request, uint64_t& period_ns);
+  bool RetireMeasured(const Request& request, uint64_t period_ns);
+  // Of the newest `last` needs, how many are past room_ns.
+  uint32_t VsyncNeedMisses(uint32_t last, int64_t room_ns) const;
+  void ObserveVsyncNeed(uint64_t lattice_target_ns, uint64_t ready_ns);
+  void ResetVsyncNeed();
+  // The panel shows the queue in order, one image a refresh: with an output
+  // for every vsync, one image that missed its latch leaves every later one a
+  // refresh behind its own vsync, however early it is ready, until a vsync is
+  // free (Gears x4 2026-12-30: 0 of 301 on time, each ready 24-30 ms before).
+  // After vsync_queue_wait_ outputs in a row shown behind, one Synthetic is
+  // dropped to take the refresh back; the wait doubles when the queue is
+  // behind again within kVsyncQueueRelapse outputs of the last drop, and is
+  // short again after that many on time: a stormy start left it at its longest
+  // and the queue a refresh behind for half a minute (Gears x4 2026-12-31).
+  void ObserveVsyncQueue(uint64_t present_ns, bool behind);
+  bool DrainVsyncQueue(uint64_t now_ns);
+  static constexpr uint32_t kVsyncQueueWaitMin = 8;
+  static constexpr uint32_t kVsyncQueueWaitMax = 960;
+  static constexpr uint32_t kVsyncQueueRelapse = 120;
+  static constexpr uint32_t kVsyncNeedWindow = 128;
+  static constexpr uint32_t kVsyncNeedRecent = 32;
+  static constexpr uint64_t kVsyncNeedMaxPeriods = 7;
+  static constexpr uint32_t kVsyncNeedArm = 96;
+  static constexpr uint32_t kVsyncNeedRaise = 8;
+  static constexpr uint32_t kVsyncNeedLowerPermille = 100;
+  static constexpr uint32_t kVsyncNeedHold = 64;
   // The compositor latches a buffer for vsync V about one refresh before V
   // (shown frames were displayed 8.5-14 ms after ready, 2026-10-07): a slot is
   // reachable when the copy is predicted ready one refresh plus this margin
@@ -576,6 +625,22 @@ class ZeroFGMainSurfaceEgress {
   // own vsync the previous present already had.
   const bool vsync_retire_;
   uint32_t vsync_behind_streak_ = 0;
+  // zerofg_vsync_measured: from its lattice target, how long each of the last
+  // outputs needed for a vsync to show it (copy done, one refresh, margin).
+  const bool vsync_measured_;
+  bool vsync_measured_active_ = false;
+  std::array<int64_t, kVsyncNeedWindow> vsync_need_ns_ = {};
+  uint32_t vsync_need_count_ = 0;
+  uint32_t vsync_need_next_ = 0;
+  uint32_t vsync_need_hold_ = 0;
+  // The standing queue: outputs in a row shown behind, on-time outputs since
+  // the last drop, when that was, and the wait.
+  uint32_t vsync_queue_behind_ = 0;
+  uint32_t vsync_queue_clean_ = 0;
+  uint64_t vsync_queue_drained_ns_ = 0;
+  uint32_t vsync_queue_wait_ = kVsyncQueueWaitMin;
+  uint64_t vsync_queue_drains_ = 0;
+  uint64_t shadow_last_queue_drains_ = 0;
   // Pushed-phase shed (2026-11-27): consecutive outputs whose pushed phase the
   // next output could have reached one vsync earlier.
   std::atomic<uint64_t> grid_anchor_ns_{0};

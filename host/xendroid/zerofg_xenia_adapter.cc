@@ -41,4 +41,17 @@ Status Adapter::Interpolate(VkCommandBuffer command_buffer,
                                     previous, current, phase, output);
 }
 
+Status Adapter::Interpolate(VkCommandBuffer command_buffer,
+                            uint32_t frame_context_index,
+                            const Image& previous, const Image& current,
+                            const float* phases, const Image* outputs,
+                            uint32_t count) {
+  return interpolator_->Interpolate(command_buffer, frame_context_index,
+                                    previous, current, phases, outputs, count);
+}
+
+uint32_t Adapter::PicturesTogether() const {
+  return interpolator_->PicturesTogether();
+}
+
 }  // namespace zerofg::xenia

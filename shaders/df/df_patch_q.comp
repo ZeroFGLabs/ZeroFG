@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
 // df: the DIS inverse search, SEVERAL PATCHES PER 64-WIDE WAVE (the mobile form). On the Adreno the 64-wide forms pay a fixed cost per
 // patch (one wave each: launch, preamble, the uniform walk), measured at about 1.3 ms of the patch search's 1.7-2.0 ms at 720p with no
 // iteration at all; here LANES lanes carry one 8 x 8 patch, so the waves are 64 / LANES times fewer for the same arithmetic. The sums
@@ -12,6 +13,8 @@
 // pc.a = (w, h, 0, 0), pc.b = (patches x, patches y, flow offset, 8), pc.c = (S, iterations, 1 for both directions in one dispatch, direction).
 // pc.p = (1: standing still is a start too, 1: last pair's answer is a start too, this level's size over the finest's, what a new start must cost at most against the level's flow).
 // Dispatch: (ceil(patches / (64 / LANES)), 1, 2); needs a subgroup that holds whole groups of LANES (64 on the devices that run it).
+// [[unroll]]: Qualcomm's driver keeps a loop over a lane's pixels a loop, its arrays in memory. With them unrolled ahead of it (spirv-opt) the search
+// costs a quarter less there (0.248 -> 0.186 ms a pair on an Adreno 840, 1280 x 720). Turnip unrolls them itself.
 #define DF_LEVEL_SIZE(T) ivec2(pc.a.x, pc.a.y)
 #include "df_common.glsl"
 layout(local_size_x = 64) in;
@@ -44,13 +47,15 @@ float hud_keep(bool i1b, int px, int py, float t) {
 // A start's cost over half the patch: mean-normalised (weighted), as the check at the end of the search.
 float start_cost(bool i1b, int bx, int by, vec2 u, float T[NPX], float W[NPX]) {
   vec4 s = vec4(0.0);
-  for (int q = 0; q < NPX; q += 2) {
+  [[unroll]] for (int q = 0; q < NPX; q += 2) {
     float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
     s += W[q] * vec4(e, e * e, 1.0, 0.0);
   }
   vec4 t = sum_group(s);
   return t.y - t.x * t.x / max(t.z, 1e-6);
 }
+
+#define START_AT(X, Y) flow_bil(fo, w, h, X, Y)
 
 void main() {
   int nx = pc.b.x, ny = pc.b.y;
@@ -69,7 +74,7 @@ void main() {
   bool i0b = d != 0, i1b = !i0b;
   float T[NPX], ax[NPX], ay[NPX], W[NPX];
   vec4 s0 = vec4(0.0);
-  for (int q = 0; q < NPX; ++q) {
+  [[unroll]] for (int q = 0; q < NPX; ++q) {
     int px = bx + q % BW, py = by + q / BW;
     T[q] = tex_at(i0b, px, py);
     ax[q] = 0.5 * (tex_at(i0b, px + 1, py) - tex_at(i0b, px - 1, py));
@@ -81,7 +86,7 @@ void main() {
   const float wt = max(m.w, 1e-6);   // the patch's weight: 64 with the rule off
   m /= wt;
   vec4 s1 = vec4(0.0);
-  for (int q = 0; q < NPX; ++q) {
+  [[unroll]] for (int q = 0; q < NPX; ++q) {
     ax[q] -= m.y;
     ay[q] -= m.z;
     s1 += W[q] * vec4(ax[q] * ax[q], ax[q] * ay[q], ay[q] * ay[q], 0.0);
@@ -89,7 +94,7 @@ void main() {
   vec4 hs = sum_group(s1);
   float det = hs.x * hs.z - hs.y * hs.y;
   float cx = float(x0) + 3.5, cy = float(y0) + 3.5;
-  vec2 u0 = flow_bil(fo, w, h, cx, cy);
+  vec2 u0 = START_AT(cx, cy);
   // RZ+ (DF_PRODUCT_OPTS bit 5, lab cam=1, 2026-11-20): the camera's shift from df_cam.comp is a start on every level; pc.c.w the coarsest
   // level's width (0: no camera word this pair). A fast pan outruns the search's reach and RZ crossfaded A and B (Arkham 1 +1.25 dB).
   const bool cam = (DF_PRODUCT_OPTS & 32) != 0 && pc.c.w > 0 && c_pad[0] != 0u;
@@ -128,12 +133,12 @@ void main() {
     // pixels into the background, and a patch there (little texture of its own) cannot walk out of it; the background's own motion a few
     // patches further out can win the start test (PatchMatch's propagation, at a reach the bubble needs). 1: the 4 axes at R; 2: also 2R; 3: 8 directions at R and 2R.
     // 4: two starts per patch, the axis alternating with the patch's parity (i + j): half the reads, the information still crosses both axes.
-    for (int r = 1; r <= (ZFG_DF_PROP == 2 || ZFG_DF_PROP == 3 ? 2 : 1); ++r)
-      for (int k = (ZFG_DF_PROP == 4 ? 2 * ((i + j) & 1) : 0); k < (ZFG_DF_PROP == 4 ? 2 * ((i + j) & 1) + 2 : ZFG_DF_PROP == 3 ? 8 : 4); ++k) {
+    [[unroll]] for (int r = 1; r <= (ZFG_DF_PROP == 2 || ZFG_DF_PROP == 3 ? 2 : 1); ++r)
+      [[unroll]] for (int k = (ZFG_DF_PROP == 4 ? 2 * ((i + j) & 1) : 0); k < (ZFG_DF_PROP == 4 ? 2 * ((i + j) & 1) + 2 : ZFG_DF_PROP == 3 ? 8 : 4); ++k) {
         vec2 dir = vec2(k == 0 ? 1.0 : k == 1 ? -1.0 : k >= 4 ? (k % 2 == 0 ? 0.7071 : -0.7071) : 0.0,
                         k == 2 ? 1.0 : k == 3 ? -1.0 : k >= 4 ? (k < 6 ? 0.7071 : -0.7071) : 0.0);
         vec2 o = ZFG_DF_PROP_R * float(r) * dir;
-        vec2 v = flow_bil(fo, w, h, cx + o.x, cy + o.y);
+        vec2 v = START_AT(cx + o.x, cy + o.y);
 #ifndef ZFG_DF_PROP_BIAS
 #define ZFG_DF_PROP_BIAS 1.0   // a propagated start's cost is scaled by this before the test (below 1: easier than the 20 % other starts need)
 #endif
@@ -163,7 +168,7 @@ void main() {
     float ixx = hs.z / det, ixy = -hs.y / det, iyy = hs.x / det;
     for (int it = 0; it < pc.c.y; ++it) {
       vec4 sb = vec4(0.0);
-      for (int q = 0; q < NPX; ++q) {
+      [[unroll]] for (int q = 0; q < NPX; ++q) {
         float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
         sb += W[q] * vec4(ax[q] * e, ay[q] * e, 0.0, 0.0);
       }
@@ -175,7 +180,7 @@ void main() {
       if (dot(du, du) < 1e-4) break;
     }
     vec4 sd = vec4(0.0);
-    for (int q = 0; q < NPX; ++q) {
+    [[unroll]] for (int q = 0; q < NPX; ++q) {
       float fx = float(bx + q % BW), fy = float(by + q / BW);
       float d0 = tex_bil(i1b, fx + u0.x, fy + u0.y) - T[q];
       float d1 = tex_bil(i1b, fx + u.x, fy + u.y) - T[q];
@@ -184,5 +189,7 @@ void main() {
     vec4 s = sum_group(sd);
     if (s.w - s.z * s.z / wt > s.y - s.x * s.x / wt) u = u0;
   }
-  if (live && lane == 0u) pflow[pb + j * nx + i] = u;
+  if (live && lane == 0u) {
+    pflow[pb + j * nx + i] = u;
+  }
 }

@@ -1,0 +1,103 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The repair's second half (after df_fill.comp, before anything reads the flow): where the filled flow is not smooth, a texel takes the vector median of
+// the 3 x 3 texels STEP apart, the one motion among them with the least total distance to the others: holes and lone texels go, edges stay where they
+// are; a texel both of whose neighbours on some line move as it does is part of a thin thing, a forearm three texels wide, and stays too. The mark: seen
+// (0.75) where most of the texels that move as the winner are. And the HUD, once a pair for all its pictures: in the flow's b, where nobody needs the luma
+// from here on, how much of what is here belongs to the screen, 2 on a letter (df_common.glsl hud_share).
+// pc.a = (w, h, the flow texel in picture pixels), pc.c.x: texA holds B and texB A (every other pair: B's pyramid stays where it is when it becomes the
+// next pair's A), pc.c.w: is the HUD held. Written out, not looped: an array with a moving index goes to memory.
+#include "df_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+#define STEP 2
+float limit2(vec2 m) { return max(9.0 / float(pc.a.z * pc.a.z), 0.01 * dot(m, m)); }   // squared
+float off(vec2 a, vec2 b) { a -= b; return dot(a, a); }
+float far(vec4 a, vec4 b) { return min(distance(a.xy, b.xy), 16.0); }
+// The HUD. With the world going by behind a letter, the motion found there is the world's. So each texel looks for itself, in the half-size lumas of both
+// Reals: how many of the 4 x 4 pixels round it stand still and stand out from one beside them (a flat wall that stands still says nothing).
+#define ROWS(N, T, P) \
+  const vec4 N##p = textureGather(T, (P) * inv), N##q = textureGather(T, ((P) + vec2(2, 0)) * inv); \
+  const vec4 N##r = textureGather(T, ((P) + vec2(0, 2)) * inv), N##s = textureGather(T, ((P) + vec2(2, 2)) * inv); \
+  const mat4 N = mat4(vec4(N##p.wz, N##q.wz), vec4(N##p.xy, N##q.xy), vec4(N##r.wz, N##s.wz), vec4(N##r.xy, N##s.xy));
+// How far each of a row's pixels is from the most different one beside it: a difference between two pixels serves both.
+#define BESIDE(N, J, V) max(max(abs(vec4(N##h##J.x, N##h##J.xyz)), abs(vec4(N##h##J.xyz, N##h##J.z))), V)
+#define SIDES(N) \
+  const vec3 N##h0 = N[0].yzw - N[0].xyz, N##h1 = N[1].yzw - N[1].xyz, N##h2 = N[2].yzw - N[2].xyz, N##h3 = N[3].yzw - N[3].xyz; \
+  const vec4 N##v0 = N[1] - N[0], N##v1 = N[2] - N[1], N##v2 = N[3] - N[2];
+#define ROW(J, VA, VB) { \
+  edge[J] = min(BESIDE(a, J, VA), BESIDE(b, J, VB)); \
+  still[J] = vec4(greaterThan(edge[J], vec4(25.0))) * vec4(lessThan(abs(a[J] - b[J]), min(0.3 * edge[J], vec4(30.0)))); \
+}
+#define LEFT(J) n += dot(still[J] * (1.0 - max(moves_a * vec4(lessThan(abs(a[J] - to_b[J]), max(0.3 * edge[J], vec4(6.0)))), moves_b * vec4(lessThan(abs(b[J] - to_a[J]), max(0.3 * edge[J], vec4(6.0)))))), vec4(1.0));
+const float kCarries = 3.0;   // pixels of the picture a pair: a motion that carries a thing away from where it stood
+// How much of this texel is the HUD's: 2 on a letter, else up to 1. a4: the flow of the Real in texA, b4: of the one in texB.
+float of_the_screen(ivec2 q, vec4 a4, vec4 b4) {
+  const vec2 inv = 1.0 / vec2(textureSize(texA, 0)), at = vec2(q * (pc.a.z / 2));
+  ROWS(a, texA, at)
+  ROWS(b, texB, at)
+  SIDES(a)
+  SIDES(b)
+  mat4 still, edge;
+  ROW(0, abs(av0), abs(bv0)) ROW(1, max(abs(av0), abs(av1)), max(abs(bv0), abs(bv1))) ROW(2, max(abs(av1), abs(av2)), max(abs(bv1), abs(bv2))) ROW(3, abs(av2), abs(bv2))
+  const float stood = dot(still[0] + still[1] + still[2] + still[3], vec4(1.0));
+  float n = stood;
+  const float speed_a = float(pc.a.z) * length(a4.xy), speed_b = float(pc.a.z) * length(b4.xy);   // pixels of the picture a pair
+  if (n > 0.0 && max(speed_a, speed_b) > kCarries) {
+    // What the motion carries along is the world's, however still it looks here: the bar of a railing that came to where the last one stood.
+    ROWS(to_b, texB, at + round(a4.xy * float(pc.a.z / 2)))
+    ROWS(to_a, texA, at + round(b4.xy * float(pc.a.z / 2)))
+    const float moves_a = float(speed_a > kCarries), moves_b = float(speed_b > kCarries);
+    n = 0.0;
+    LEFT(0) LEFT(1) LEFT(2) LEFT(3)
+  }
+  // The HUD goes on standing there, the world only by chance: the counts of the pairs add up, each pair the old ones for a quarter less, and what is said
+  // to move asks for more of them, most where both flows close their loops and go as their neighbours do. What may as well stand still as go along (a
+  // minimap's grid, and the world behind it goes by whole cells) tells nothing: what was known stays.
+  const bool either = stood >= 8.0 && n <= 0.25 * stood;
+  const float sum = either ? dens[q.y * pc.a.x + q.x] : 0.75 * dens[q.y * pc.a.x + q.x] + min(n, 8.0);
+  dens[q.y * pc.a.x + q.x] = sum;
+  const float enough = clamp(3.5 * max(speed_a, speed_b), 2.0, 10.0) * (min(a4.w, b4.w) > 0.99 ? 2.7 : 1.0);
+  return (n > 0.0 || either) && sum >= enough ? 2.0 : min(2.0 * sum / enough, 1.0);
+}
+// A letter is a few texels wide: its neighbours, the world going by behind it, would outvote it. It stands still and both Reals see it.
+bool stands(vec4 v) { return v.w >= 0.5 && dot(v.xy, v.xy) <= 1.0; }
+bool on_a_line(vec2 m, vec2 v0, vec2 v1, vec2 v2, vec2 v3, vec2 v5, vec2 v6, vec2 v7, vec2 v8) {
+  const float l = limit2(m);
+  return min(min(max(off(v1, m), off(v7, m)), max(off(v3, m), off(v5, m))), min(max(off(v0, m), off(v8, m)), max(off(v2, m), off(v6, m)))) <= l;
+}
+#define AT(T, X, Y) texelFetch(T, clamp(q + STEP * ivec2(X, Y), ivec2(0), pc.a.xy - 1), 0)
+#define PAIR(I, J) t = far(v##I, v##J); s##I += t; s##J += t;
+#define LEAST(I) if (s##I < low) { low = s##I; m = v##I.xy; }
+#define COUNT(I) if (off(v##I.xy, m) <= l) more += v##I.w > 0.5 ? 1.0 : -1.0;
+#define SORT(I, J) t = min(p##I, p##J); p##J = max(p##I, p##J); p##I = t;
+#define NEAR(I) { const float s = off(v##I.xy, p4); if (s < low) { low = s; m = v##I.xy; } }
+#define VOTE(T, OUT, OWN) { \
+  const vec4 v4 = OWN; \
+  if (v4.w > 0.99 || (hud > 1.0 && stands(v4))) { imageStore(OUT, q, vec4(v4.xy, hud, v4.w)); } else { \
+    const vec4 v0 = AT(T, -1, -1), v1 = AT(T, 0, -1), v2 = AT(T, 1, -1), v3 = AT(T, -1, 0); \
+    const vec4 v5 = AT(T, 1, 0), v6 = AT(T, -1, 1), v7 = AT(T, 0, 1), v8 = AT(T, 1, 1); \
+    if (v4.w > 0.5 && on_a_line(v4.xy, v0.xy, v1.xy, v2.xy, v3.xy, v5.xy, v6.xy, v7.xy, v8.xy)) { imageStore(OUT, q, vec4(v4.xy, hud, v4.w)); } else { \
+    vec2 p0 = v0.xy, p1 = v1.xy, p2 = v2.xy, p3 = v3.xy, p4 = v4.xy, p5 = v5.xy, p6 = v6.xy, p7 = v7.xy, p8 = v8.xy, t; \
+    SORT(1, 2) SORT(4, 5) SORT(7, 8) SORT(0, 1) SORT(3, 4) SORT(6, 7) SORT(1, 2) SORT(4, 5) SORT(7, 8) \
+    p3 = max(p0, p3); p5 = min(p5, p8); SORT(4, 7) p6 = max(p3, p6); p4 = max(p1, p4); p2 = min(p2, p5); p4 = min(p4, p7); \
+    SORT(4, 2) p4 = max(p6, p4); p4 = min(p4, p2); \
+    float low = 0.999 * off(v4.xy, p4); \
+    vec2 m = v4.xy; \
+    NEAR(0) NEAR(1) NEAR(2) NEAR(3) NEAR(5) NEAR(6) NEAR(7) NEAR(8) \
+    const float l = limit2(m); \
+    float more = 0.0; \
+    COUNT(0) COUNT(1) COUNT(2) COUNT(3) COUNT(4) COUNT(5) COUNT(6) COUNT(7) COUNT(8) \
+    imageStore(OUT, q, vec4(m, hud, more > 0.0 ? 0.75 : 0.0)); } \
+  } \
+}
+
+void main() {
+  const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (q.x >= pc.a.x || q.y >= pc.a.y) return;
+  const vec4 a4 = texelFetch(flowT0, q, 0), b4 = texelFetch(flowT1, q, 0);
+  float hud = 0.0;
+  const bool turned = pc.c.x != 0;
+  if (pc.c.w != 0) hud = of_the_screen(q, turned ? b4 : a4, turned ? a4 : b4);
+  VOTE(flowT0, flowO0, a4)
+  VOTE(flowT1, flowO1, b4)
+}

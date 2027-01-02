@@ -3,32 +3,37 @@
 // testbed/tools/densefg/df_pairs.cpp, the CPU form it mirrors. Every plane is a storage buffer: the prototype measures the algorithm, not a tuned layout.
 // Pixel-index coordinates: the centre of pixel i is i (bilinear reads clamp to the plane).
 
-layout(std430, binding = 0) buffer SrcBuf { uint src_words[]; };      // A then B, the full-resolution Reals (A2B10G10R10 or RGBA8)
-layout(std430, binding = 1) buffer PyrBuf { float pyr[]; };            // luma pyramids of A and B (0..255)
-layout(std430, binding = 2) buffer FlowBuf { vec2 flow[]; };           // dense flow per level and direction (0: A -> B, 1: B -> A)
-layout(std430, binding = 3) buffer PatchBuf { vec2 pflow[]; };         // per-patch flow of the level being solved
-layout(std430, binding = 4) buffer VrBuf { float vrs[]; };             // variational refinement scratch: Ix, Iy, It, du0, dv0, du1, dv1 per pixel
-layout(std430, binding = 5) buffer AccBuf { uint acc[]; };             // splat accumulators: R, G, B, W per full-resolution pixel (fixed point)
-layout(std430, binding = 6) buffer MidBuf { vec4 mid[]; };             // the middle picture before the cleanup (rgb) and the doubt indicator (w)
-layout(std430, binding = 7) buffer DensBuf { float dens[]; };          // the density of doubtful pixels
-layout(std430, binding = 8) buffer OutBuf { uint out_words[]; };       // the output, A2B10G10R10
+layout(std430, binding = 8) buffer SrcBuf { uint src_words[]; };      // A then B, the full-resolution Reals (A2B10G10R10 or RGBA8)
+layout(std430, binding = 9) buffer PyrBuf { float pyr[]; };            // luma pyramids of A and B (0..255)
+layout(std430, binding = 6) buffer FlowBuf { vec2 flow[]; };           // dense flow per level and direction (0: A -> B, 1: B -> A)
+layout(std430, binding = 7) buffer PatchBuf { vec2 pflow[]; };         // per-patch flow of the level being solved
+layout(std430, binding = 10) buffer VrBuf { float vrs[]; };             // variational refinement scratch: Ix, Iy, It, du0, dv0, du1, dv1 per pixel
+layout(std430, binding = 11) buffer AccBuf { uint acc[]; };             // splat accumulators: R, G, B, W per full-resolution pixel (fixed point)
+layout(std430, binding = 12) buffer MidBuf { vec4 mid[]; };             // the middle picture before the cleanup (rgb) and the doubt indicator (w)
+layout(std430, binding = 13) buffer DensBuf { float dens[]; };          // the density of doubtful pixels
+layout(std430, binding = 14) buffer OutBuf { uint out_words[]; };       // the output, A2B10G10R10
 layout(std430, binding = 19) buffer MidWBuf { uint midw[]; };          // the compact middle picture: A2B10G10R10 words, the doubt indicator in bit 30
 
 // The luma pyramid as R16F textures (one descriptor set per level): the readers sample with the hardware bilinear filter (clamp to edge), the
 // writers store through the storage views of the same images.
-layout(binding = 9) uniform sampler2D texA;
-layout(binding = 10) uniform sampler2D texB;
-layout(binding = 11, r16f) uniform writeonly image2D outA;
-layout(binding = 12, r16f) uniform writeonly image2D outB;
+layout(binding = 4) uniform sampler2D texA;
+layout(binding = 5) uniform sampler2D texB;
+layout(binding = 15, r16f) uniform writeonly image2D outA;
+layout(binding = 16, r16f) uniform writeonly image2D outB;
 
 // The Reals themselves (0..1 rgb through the hardware bilinear filter), and the finest solved level's flow per direction as RG16F textures (the dense
 // pass, or the refinement after it, writes them through their storage views): the `tx` form of the final pass reads these instead of the buffers.
-layout(binding = 13) uniform sampler2D realA;
-layout(binding = 14) uniform sampler2D realB;
-layout(binding = 15) uniform sampler2D flowT0;
-layout(binding = 16) uniform sampler2D flowT1;
+layout(binding = 0) uniform sampler2D realA;
+layout(binding = 1) uniform sampler2D realB;
+layout(binding = 2) uniform sampler2D flowT0;
+layout(binding = 3) uniform sampler2D flowT1;
+#ifdef DF_FLOW_RW   // a pass that goes back over its own flow
+layout(binding = 17, rgba16f) uniform image2D flowO0;
+layout(binding = 18, rgba16f) uniform image2D flowO1;
+#else
 layout(binding = 17, rgba16f) uniform writeonly image2D flowO0;   // rg: the flow; b: its own Real's luma at that texel (the guide of full_flow_g)
 layout(binding = 18, rgba16f) uniform writeonly image2D flowO1;
+#endif
 
 // The mobile patch search (df_patch_t): per level, I0's luma and its central differences packed (T, gx, gy) in an RGBA16F texture per Real
 // (df_grad writes them through the storage views), so a patch pixel costs one fetch instead of five.
@@ -134,6 +139,13 @@ float hud_rule_w(int x, int y, int word) {
   const vec2 l = sc - vec2(i0);
   return mix(mix(dens[n + i0.y * CW + i0.x], dens[n + i0.y * CW + i1.x], l.x),
              mix(dens[n + i1.y * CW + i0.x], dens[n + i1.y * CW + i1.x], l.x), l.y);
+}
+
+// How much of a pixel is the screen's, in the repair's form (df_final_r.comp, df_clean_r.comp): hud is what df_vote.comp wrote, read between its texels, and d
+// how far the two Reals differ here. Up to 1 it is a weight; a letter's 2 holds a little past its own texels, and lets the letter differ by what shines
+// through it.
+float hud_share(vec3 d, float hud) {
+  return min(hud, 1.0) * exp(-max(max(d.x, max(d.y, d.z)) - 0.15 * clamp(hud - 1.0, 0.0, 1.0), 0.0) / 0.06);
 }
 
 // The blend with A and B in place already fetched (the final pass's HUD hold reads them for every pixel).

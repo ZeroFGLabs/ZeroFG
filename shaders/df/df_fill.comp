@@ -1,0 +1,119 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The repair of the solved flow, once per pair at the flow's own size (F01 lives on A, F10 on B), written to images of its own for df_vote.comp:
+// 1. One Real's loop closes: the other takes the same motion turned around, as it is where it came from, where that is explained (it leaves the picture, goes behind something
+//    that moves otherwise, or looks the same there).
+// 2. Neither closes: the texel's own motion where both searches agree on it, and the trusted motions of the texels REACH away to the left and to the
+//    right compete on the lumas of the two Reals, which the flow images carry, at three texels around; the best takes both. Each is judged from the Real
+//    whose field has it: all from A's side, a turning arm breaks (Spider-Man -1 dB there). The Reals' colours cost four times as much on the Adreno 840
+//    and bought nothing. Standing still is no candidate of its own: in a world that rushes by, any flat patch matches in place, and the picture kept
+//    still pieces of it (Uncharted 4 +0.20 dB without it). Where the last pair ended nearly still, though, and the two searches disagree, the slower of
+//    them is what stands in front, and its lumas count half (a forearm before a street that rushes by).
+// Written: rg the flow, b the luma of its Real, a the mark: 1 seen by both and as its neighbours move, 0.75 seen beside another motion, 0 not seen.
+// pc.a = (w, h, the flow texel in picture pixels), pc.c.z: flowO1 still holds what this very pass wrote in the last pair. No arrays: the number of registers decides how many waves are in flight.
+#define DF_FLOW_RW
+#include "df_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+#define REACH 7
+#define MATCH 30.0   // a difference of lumas (0..255) under this is a match
+vec4 at0(vec2 p) { return textureLod(flowT0, p * (1.0 / vec2(pc.a.xy)) + 0.5 / vec2(pc.a.xy), 0.0); }
+vec4 at1(vec2 p) { return textureLod(flowT1, p * (1.0 / vec2(pc.a.xy)) + 0.5 / vec2(pc.a.xy), 0.0); }
+bool inside(vec2 p) {   // the picture
+  const vec2 from_middle = abs(p * (2.0 / vec2(pc.a.xy - 1)) - 1.0);
+  return max(from_middle.x, from_middle.y) <= 1.0;
+}
+float square(vec2 m) { return dot(m, m); }
+float limit2(vec2 m) { return max(25.0 / float(pc.a.z * pc.a.z), 0.01 * dot(m, m)); }   // a loop closes within five pixels of the picture; squared
+float luma(bool b, vec2 p) { return b ? at1(p).z : at0(p).z; }
+float apart(float p, float q) { return min(abs(p - q), 60.0); }
+vec3 around(bool b, vec2 p) { return vec3(luma(b, p + vec2(0.0, -1.0)), luma(b, p + vec2(-1.0, 1.0)), luma(b, p + vec2(1.0, 1.0))); }
+float against(vec3 s, bool b, vec2 p) {   // the lumas s around the texel against the other Real's (b: it is B) around p
+  return (apart(s.x, luma(b, p + vec2(0.0, -1.0))) + apart(s.y, luma(b, p + vec2(-1.0, 1.0))) + apart(s.z, luma(b, p + vec2(1.0, 1.0)))) / 3.6;
+}
+
+void main() {
+  const ivec2 q = ivec2(gl_GlobalInvocationID.xy), top = pc.a.xy - 1;
+  if (q.x > top.x || q.y > top.y) return;
+  const vec4 f0 = texelFetch(flowT0, q, 0), f1 = texelFetch(flowT1, q, 0);
+  const vec2 land0 = vec2(q) + f0.xy, land1 = vec2(q) + f1.xy;
+  const bool c0 = inside(land0) && square(at1(land0).xy + f0.xy) <= limit2(f0.xy);
+  const bool c1 = inside(land1) && square(at0(land1).xy + f1.xy) <= limit2(f1.xy);
+  vec3 o0 = vec3(f0.xy, c0 ? 1.0 : 0.0), o1 = vec3(f1.xy, c1 ? 1.0 : 0.0);
+  bool open = !c0 && !c1;
+  if (c0 != c1) {
+    vec2 m = c0 ? -f0.xy : -f1.xy;
+    const vec2 land = vec2(q) + m;
+    bool explained = !inside(land);
+    float seen = 0.0;
+    if (!explained) {
+      const vec4 r = c0 ? at0(land) : at1(land);
+      const float miss = square(r.xy + m), limit = limit2(m);
+      explained = miss > limit;
+      if (!explained) {
+        seen = 1.0;
+        explained = abs(r.z - (c0 ? f1.z : f0.z)) <= 10.0;
+      }
+      if (miss <= 16.0 * limit) m = -r.xy;   // what came to this texel left from there: where the flow has a slope, this is its motion, not the texel's own
+    }
+    if (!explained) open = true;
+    else if (c0) o1 = vec3(m, seen);
+    else o0 = vec3(m, seen);
+  }
+  if (open) {
+    const vec3 a = around(false, vec2(q)), b = around(true, vec2(q));
+    vec2 best = vec2(0.0), had = vec2(1e4);
+    float low = MATCH;
+    if (square(f0.xy + f1.xy) <= 16.0 * limit2(f0.xy)) {   // two searches made apart say about the same: a hand may be right though no loop closes
+      const float own0 = inside(land0) ? against(a, true, land0) : 1e3, own1 = inside(land1) ? against(b, false, land1) : 1e3;
+      if (own0 < low) { low = own0; best = f0.xy; }
+      if (own1 < low) { low = own1; best = -f1.xy; }
+    } else if (pc.c.z != 0) {
+      const vec2 last = imageLoad(flowO1, q).xy;   // the last pair's motion on its B, which is this pair's A
+      const float s0 = dot(f0.xy, f0.xy), s1 = dot(f1.xy, f1.xy);
+      const bool slow0 = s0 < 0.25 * s1, slow1 = s1 < 0.25 * s0;
+      if (dot(last, last) < 9.0 && (slow0 || slow1) && inside(slow0 ? land0 : land1)) {
+        const vec2 m = slow0 ? f0.xy : -f1.xy;
+        const float own = 0.5 * max(against(a, true, vec2(q) + m), against(b, false, vec2(q) - m));
+        if (own < low) { low = own; best = m; }
+      }
+    }
+    for (int k = 0; k < 2; ++k) {
+      const ivec2 n = q + ivec2(k == 0 ? REACH : -REACH, 0);
+      if (!inside(vec2(n))) continue;
+      // The motion F01 has there if its loop closes, else the one F10 has, turned around.
+      vec2 v = texelFetch(flowT0, n, 0).xy, land = vec2(n) + v;
+      bool from_b = false, ok = inside(land) && square(at1(land).xy + v) <= limit2(v);
+      if (!ok) {
+        from_b = true;
+        v = texelFetch(flowT1, n, 0).xy;
+        land = vec2(n) + v;
+        ok = inside(land) && square(at0(land).xy + v) <= limit2(v);
+        v = -v;
+      }
+      if (!ok || square(v - had) <= 0.25 * limit2(v)) continue;
+      had = v;
+      const float s = from_b ? against(b, false, vec2(q) - v) : against(a, true, vec2(q) + v);
+      if (s < low) { low = s; best = v; }
+    }
+    if (low < MATCH) {
+      o0 = vec3(best, 1.0);
+      o1 = vec3(-best, 1.0);
+    }
+  }
+  // Do the four texels around move as it does?
+#define BESIDE(AT, X, Y) { const vec2 g = abs(AT(vec2(q) + vec2(X, Y)).xy - m); most = max(most, max(g.x, g.y)); }
+#define AS_AROUND(AT, OUT, M) { \
+    const vec2 m = M; \
+    float most = 0.0; \
+    BESIDE(AT, 1, 0) BESIDE(AT, -1, 0) BESIDE(AT, 0, 1) BESIDE(AT, 0, -1) \
+    if (most > 1.0 + 0.03 * max(abs(m.x), abs(m.y))) OUT = 0.75; \
+  }
+  if (o0.z > 0.5) {
+    if (o0.xy != f0.xy) o0.z = 0.75; else AS_AROUND(at0, o0.z, o0.xy)
+  }
+  if (o1.z > 0.5) {
+    if (o1.xy != f1.xy) o1.z = 0.75; else AS_AROUND(at1, o1.z, o1.xy)
+  }
+  imageStore(flowO0, q, vec4(o0.xy, f0.z, o0.z));
+  imageStore(flowO1, q, vec4(o1.xy, f1.z, o1.z));
+}

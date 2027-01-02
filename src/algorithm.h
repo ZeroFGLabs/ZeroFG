@@ -19,6 +19,20 @@ class AlgorithmContext {
                              const Image& current, float phase,
                              const Image& output) = 0;
 
+  // Several pictures of one pair (x3/x4) in one record: an engine that can makes them together, any other one after the other. Every argument as
+  // Interpolate's; the phases rise.
+  virtual Status InterpolateAll(VkCommandBuffer command_buffer, const Image& previous, const Image& current, const float* phases, const Image* outputs, uint32_t count) {
+    for (uint32_t k = 0; k < count; ++k) {
+      if (k) SetPairRepeat(true);
+      const Status status = Interpolate(command_buffer, previous, current, phases[k], outputs[k]);
+      if (status != Status::kSuccess) return status;
+    }
+    return Status::kSuccess;
+  }
+
+  // How many pictures InterpolateAll makes together, where the outputs allow it (1: it records them one after the other).
+  virtual uint32_t PicturesTogether() const { return 1; }
+
   // MFG (x3/x4): the next Interpolate is another phase of the pair this context recorded last (Interpolator::Interpolate decides it from
   // the sequences and the geometry). The engine then records only what depends on the phase: the per-pair work (the flow) is the
   // last record's. Cleared after the call.

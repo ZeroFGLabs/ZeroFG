@@ -1,0 +1,257 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifndef ZFG_NO_WAVES
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
+#extension GL_EXT_control_flow_attributes : require   // Qualcomm's driver keeps a loop over a lane's pixels a loop, its arrays in memory
+// The motion repair's search (df_patch_q.comp is the form without it): inverse-compositional Gauss-Newton on mean-normalised 8 x 8 patches, from the best of
+// several starts; a patch that ends worse than it started keeps its start. Eight patches a wave of 64, a 4 x 2 block of pixels a lane, sums inside each
+// eight lanes by shuffle-xor. The Adreno 840 is bound by the sums: a place is the block's own plus the motion, then a fixed step a pixel, and two starts
+// share their exchanges. Two thirds of the instructions of the form with weights, 0.215 -> 0.171 ms a pair at 1280 x 720 (Turnip).
+// A patch grows and turns as the flow around it does: a camera that drives on makes a bridge a fifth larger from one Real to the next, and the thin rail on
+// it matches nowhere at its old size (Forza: 4 % of the 32 pixel blocks matched, 43 % each with a size of its own).
+// ZFG_NO_WAVES: the same numbers without subgroup operations (Backend::kCompat): a group is one patch of eight lanes, its sums in shared memory in the
+// order of the exchanges; dispatch (patches x, patches y) groups.
+// pc.a = (w, h, 0, 0), pc.b = (patches x, y, the coarser level's flow or -1), pc.c = (4, iterations, 0, the coarsest level's width where the camera's shift is a start).
+// pc.p = (1: standing still is a start, 1: the last pair's answer is one, this level's size over the finest's, what a new start must cost at most against the level's flow).
+#define DF_LEVEL_SIZE(T) ivec2(pc.a.x, pc.a.y)
+#include "df_common.glsl"
+#ifdef ZFG_NO_WAVES
+layout(local_size_x = 8) in;
+shared vec4 s_lanes[8];
+vec4 sum_group(vec4 v) {
+  s_lanes[gl_LocalInvocationIndex] = v;
+  barrier();
+  const vec4 r = ((s_lanes[0] + s_lanes[1]) + (s_lanes[2] + s_lanes[3])) + ((s_lanes[4] + s_lanes[5]) + (s_lanes[6] + s_lanes[7]));
+  barrier();
+  return r;
+}
+vec2 sum_group(vec2 v) { return sum_group(vec4(v, 0.0, 0.0)).xy; }
+vec3 sum_group(vec3 v) { return sum_group(vec4(v, 0.0)).xyz; }
+#define ANY(X) (X)   // all eight lanes know the same
+#define ALL(X) (X)
+#else
+layout(local_size_x = 64) in;
+#define SUM_GROUP(T) T sum_group(T v) { v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u); v += subgroupShuffleXor(v, 4u); return v; }
+SUM_GROUP(vec2)
+SUM_GROUP(vec3)
+SUM_GROUP(vec4)
+#define ANY(X) subgroupAny(X)
+#define ALL(X) subgroupAll(X)
+#endif
+
+const bool kOnB = DF_DIR != 0, kOther = DF_DIR == 0;   // the patch lies on this Real, and is looked for in the other
+
+float add4(vec4 v) { return v.x + v.y + v.z + v.w; }
+
+vec2 two_costs(vec4 e0, vec4 e1) {
+  const vec4 s = sum_group(vec4(add4(e0), dot(e0, e0), add4(e1), dot(e1, e1)));
+  return s.yw - s.xz * s.xz * (1.0 / 32.0);
+}
+
+// Twice the flow of a level at a place (its pixels), bilinear.
+vec2 coarser(int from, int across, vec2 end, vec2 at) {
+  at = clamp(at, vec2(0.0), end);
+  const ivec2 q = ivec2(at);
+  const vec2 f = at - vec2(q);
+  const int k = from + q.y * across + q.x;
+  const vec2 v0 = mix(flow[k], flow[k + 1], f.x), v1 = mix(flow[k + across], flow[k + across + 1], f.x);
+  return 2.0 * mix(v0, v1, f.y);
+}
+#define REACH 12.0      // Motion R.A.N.G.E.: what the level's flow says on the four sides, this far away, is a start too, carried on to here
+#define GROW_MOST 0.3   // a patch grows or turns by this much at most: more is the edge of a motion, not a growth
+
+// A patch's motion, and beside it how badly it matches and how it grows and turns.
+void put(int patch_at, vec2 u, float miss, vec2 grown) {
+  const int count = pc.b.x * pc.b.y, at = DF_DIR * count + patch_at;
+  pflow[at] = u;
+  pflow[2 * count + at] = vec2(sqrt(max(miss, 0.0)), uintBitsToFloat(packHalf2x16(1.0 + grown)));   // off zero: no denormal to lose
+}
+
+void main() {
+  const int nx = pc.b.x, ny = pc.b.y, w = pc.a.x, h = pc.a.y, count = nx * ny;
+#ifdef ZFG_NO_WAVES
+  const uint lane = gl_LocalInvocationIndex;
+  const int p = int(gl_WorkGroupID.y) * nx + int(gl_WorkGroupID.x);
+#else
+  const uint lane = gl_SubgroupInvocationID & 7u;
+  const int p = int(gl_WorkGroupID.x) * 8 + int(gl_LocalInvocationID.x >> 3);
+#endif
+  const bool live = p < count;   // uniform over its patch; a dead one still runs the exchanges
+  const int pp = live ? p : 0, j = int((float(pp) + 0.5) * (1.0 / float(nx))), i = pp - j * nx;
+  const int x0 = min(4 * i, w - 8), y0 = min(4 * j, h - 8);
+  const vec2 px = 1.0 / vec2(w, h), o = vec2(x0 + 4 * int(lane & 1u), y0 + 2 * int(lane >> 1)) * px, corner = o + 0.5 * px;
+
+  // The block and the pixel around it from six gathers, each the 2 x 2 texels around a common corner; the central differences.
+  vec4 g0, g1, g2, g3, g4, g5;
+#define GATHER_BLOCK(TEX) \
+  g0 = textureGather(TEX, o); g1 = textureGather(TEX, o + vec2(2.0, 0.0) * px); g2 = textureGather(TEX, o + vec2(4.0, 0.0) * px); \
+  g3 = textureGather(TEX, o + vec2(0.0, 2.0) * px); g4 = textureGather(TEX, o + vec2(2.0, 2.0) * px); g5 = textureGather(TEX, o + vec2(4.0, 2.0) * px);
+  if (kOnB) { GATHER_BLOCK(texB) } else { GATHER_BLOCK(texA) }
+  const vec4 t0 = vec4(g0.y, g1.xy, g2.x), t1 = vec4(g3.z, g4.wz, g5.w);   // its two rows
+  vec4 ax0 = 0.5 * (vec4(g1.xy, g2.xy) - vec4(g0.xy, g1.xy)), ax1 = 0.5 * (vec4(g4.wz, g5.wz) - vec4(g3.wz, g4.wz));
+  vec4 ay0 = 0.5 * (t1 - vec4(g0.z, g1.wz, g2.w)), ay1 = 0.5 * (vec4(g3.y, g4.xy, g5.x) - t0);
+#define ADD8(A, B) (A.x + A.y + A.z + A.w + B.x + B.y + B.z + B.w)
+#define DOT8(A, B, C, D) (dot(A, C) + dot(B, D))
+  const vec2 m = sum_group(vec2(ADD8(ax0, ax1), ADD8(ay0, ay1))) * (1.0 / 64.0);
+  ax0 -= m.x; ax1 -= m.x; ay0 -= m.y; ay1 -= m.y;
+  const vec3 hs = sum_group(vec3(DOT8(ax0, ax1, ax0, ax1), DOT8(ax0, ax1, ay0, ay1), DOT8(ay0, ay1, ay0, ay1)));
+  const float det = hs.x * hs.z - hs.y * hs.y;
+
+#define READ(P) (kOther ? textureLod(texB, P, 0.0).r : textureLod(texA, P, 0.0).r)
+#define STEP(X, Y) vec2(float(X) * px.x, float(Y) * px.y)
+#define ROW0(P) (vec4(READ(P), READ(P + STEP(1, 0)), READ(P + STEP(2, 0)), READ(P + STEP(3, 0))) - t0)
+#define ROW1(P) (vec4(READ(P + STEP(0, 1)), READ(P + STEP(1, 1)), READ(P + STEP(2, 1)), READ(P + STEP(3, 1))) - t1)
+#define ROW0H(P) (vec2(READ(P), READ(P + STEP(2, 0))) - t0.xz)
+#define ROW1H(P) (vec2(READ(P + STEP(0, 1)), READ(P + STEP(2, 1))) - t1.xz)
+  // The same rows of a patch that grows by J.x and turns by J.y: a pixel to the right is gx, one down gy, the lane's own first pixel gc.
+  vec2 gx, gy, gc;
+#define GROW(J) { \
+    const vec2 off = corner / px - 0.5 - c; \
+    gx = vec2(1.0 + J.x, J.y) * px; gy = vec2(-J.y, 1.0 + J.x) * px; \
+    gc = corner + vec2(J.x * off.x - J.y * off.y, J.y * off.x + J.x * off.y) * px; \
+  }
+#define GROWN0(U) (vec4(READ(gc + U * px), READ(gc + U * px + gx), READ(gc + U * px + 2.0 * gx), READ(gc + U * px + 3.0 * gx)) - t0)
+#define GROWN1(U) \
+  (vec4(READ(gc + U * px + gy), READ(gc + U * px + gy + gx), READ(gc + U * px + gy + 2.0 * gx), READ(gc + U * px + gy + 3.0 * gx)) - t1)
+#define GROWNH(U) \
+  vec4(vec2(READ(gc + U * px), READ(gc + U * px + 2.0 * gx)) - t0.xz, vec2(READ(gc + U * px + gy), READ(gc + U * px + gy + 2.0 * gx)) - t1.xz)
+  // Two starts at a time, each on every other pixel with its mean taken off: what they cost.
+#define COSTS(U0, U1) two_costs(vec4(ROW0H(corner + U0 * px), ROW1H(corner + U0 * px)), vec4(ROW0H(corner + U1 * px), ROW1H(corner + U1 * px)))
+
+  const vec2 c = vec2(x0, y0) + 3.5;
+  vec2 u0 = vec2(0.0), grown = vec2(0.0);   // the best start, and how its patch grows and turns
+  float best = 0.0;
+  bool beside = false;   // something stood still here, or 8 level pixels away, while the world rushed by
+  float ease = 1.0;
+  bool still = false;    // the coarser level says that all stands here, and the pixels in place are the same
+  float in_place = 0.0;
+  vec2 last = vec2(0.0);
+  if (pc.p.y != 0.0) {
+    // What stood still in the last pair at this place, in the middle of a world that rushed by (the character the camera follows), most likely still
+    // does: standing still, and the motion it had, start easier there and only there (4 and 16 flow texels a pair, 8 level pixels around).
+    const vec2 at = (c + 0.5) * px, away = 8.0 * px;
+    const vec2 v0 = textureLod(flowT1, at, 0.0).rg;
+    const vec2 v1 = textureLod(flowT1, vec2(at.x + away.x, at.y), 0.0).rg, v2 = textureLod(flowT1, vec2(at.x - away.x, at.y), 0.0).rg;
+    const vec2 v3 = textureLod(flowT1, vec2(at.x, at.y + away.y), 0.0).rg, v4 = textureLod(flowT1, vec2(at.x, at.y - away.y), 0.0).rg;
+    const float a0 = dot(v0, v0), a1 = dot(v1, v1), a2 = dot(v2, v2), a3 = dot(v3, v3), a4 = dot(v4, v4);
+    const bool rush = max(max(a1, a2), max(a3, a4)) > 256.0;
+    if (a0 < 16.0 && rush) ease = 0.4;
+    beside = rush && min(a0, min(min(a1, a2), min(a3, a4))) < 16.0;
+    // B of the last pair is A of this one: its field, turned around, sits on this very picture; on B it is the same motion, a pair later.
+    last = v0 * (pc.p.z * (DF_DIR == 0 ? -1.0 : 1.0));
+  }
+#define TAKE(V, J, COST) { const float cost = COST; if (cost < best) { u0 = V; grown = J; best = cost; } }
+  {
+    // Twice the coarser level's flow, read where it is (none on the coarsest level).
+    const int cw = (w + 1) / 2, ch = (h + 1) / 2, from = pc.b.z + DF_DIR * cw * ch;
+#define START_AT(X, Y) coarser(from, cw, vec2(cw, ch) - 1.001, 0.5 * vec2(X, Y))
+    const bool some = pc.b.z >= 0;
+    if (some) u0 = START_AT(c.x, c.y);
+    vec2 v1, v2, v3, v4;
+    if (some) {
+      v1 = START_AT(c.x + REACH, c.y); v2 = START_AT(c.x - REACH, c.y); v3 = START_AT(c.x, c.y + REACH); v4 = START_AT(c.x, c.y - REACH);
+      // It grows by the flow's slope around it, where that is one slope: not where the middle is farther off the line between two sides than that line rises.
+      const vec2 jx = (v1 - v2) * (0.5 / REACH), jy = (v3 - v4) * (0.5 / REACH), bx = abs(v1 + v2 - 2.0 * u0), by = abs(v3 + v4 - 2.0 * u0);
+      const float bend = max(max(bx.x, bx.y), max(by.x, by.y)), slope = max(max(abs(jx.x), abs(jx.y)), max(abs(jy.x), abs(jy.y)));
+      if (bend < 4.0 + 2.0 * REACH * slope && slope < GROW_MOST) grown = 0.5 * vec2(jx.x + jy.y, jx.y - jy.x);
+    }
+    GROW(grown)
+    const vec2 k = two_costs(GROWNH(u0), vec4(ROW0H(corner), ROW1H(corner)));
+    best = k.x * pc.p.w;
+    // What stands still, and has nothing moving beside it (a flat floor looks still too), is done here: 0.02 level pixels, 0.1 of 255 a pixel. A wave
+    // leaves only when all its patches are done; the answer is the patch's own, whatever it shares a wave with.
+    in_place = max(k.y, 0.0) * (1.0 / 32.0);
+    still = some && in_place < 0.01 && max(dot(u0, u0), max(max(dot(v1, v1), dot(v2, v2)), max(dot(v3, v3), dot(v4, v4)))) < 0.0004;
+    if (ALL(still || !live)) {
+      if (live && lane == 0u) put(pp, vec2(0.0), in_place, vec2(0.0));
+      return;
+    }
+    if (pc.p.x != 0.0) TAKE(vec2(0.0), vec2(0.0), ease * k.y)
+    if (some) {
+      // The motion of each side goes on to here, growing and turning as it does on its way there from twice as far: beside what matches nothing (a rail
+      // before the sky) one side is all there is.
+      const vec2 lim = vec2(GROW_MOST);
+      const vec2 d1 = (START_AT(c.x + 2.0 * REACH, c.y) - v1) * (1.0 / REACH), d2 = (v2 - START_AT(c.x - 2.0 * REACH, c.y)) * (1.0 / REACH);
+      const vec2 d3 = (START_AT(c.x, c.y + 2.0 * REACH) - v3) * (1.0 / REACH), d4 = (v4 - START_AT(c.x, c.y - 2.0 * REACH)) * (1.0 / REACH);
+      const vec2 j1 = clamp(d1, -lim, lim), j2 = clamp(d2, -lim, lim), j3 = clamp(vec2(d3.y, -d3.x), -lim, lim), j4 = clamp(vec2(d4.y, -d4.x), -lim, lim);
+      v1 -= REACH * j1;
+      v2 += REACH * j2;
+      v3 -= REACH * vec2(-j3.y, j3.x);
+      v4 += REACH * vec2(-j4.y, j4.x);
+      vec4 e1, e2;
+      GROW(j1)
+      e1 = GROWNH(v1);
+      GROW(j2)
+      e2 = GROWNH(v2);
+      const vec2 k1 = two_costs(e1, e2);
+      GROW(j3)
+      e1 = GROWNH(v3);
+      GROW(j4)
+      e2 = GROWNH(v4);
+      const vec2 k2 = two_costs(e1, e2);
+      TAKE(v1, j1, k1.x) TAKE(v2, j2, k1.y) TAKE(v3, j3, k2.x) TAKE(v4, j4, k2.y)
+    }
+    if (pc.p.y != 0.0 || pc.c.w > 0) {
+      vec2 shift = last;   // the camera's (df_cam.comp), on the coarse levels
+      if (pc.c.w > 0 && c_pad[0] != 0u) {
+        const int n = int(~c_pad[0] & 1023u), side = 2 * DF_CAM_R + 1;
+        shift = vec2(float(n % side - DF_CAM_R), float(n / side - DF_CAM_R)) * (float(w) / float(pc.c.w)) * (DF_DIR == 0 ? 1.0 : -1.0);
+      }
+      const vec2 k3 = COSTS(last, shift);
+      if (pc.p.y != 0.0) TAKE(last, vec2(0.0), ease * k3.x)
+      if (pc.c.w > 0 && c_pad[0] != 0u) TAKE(shift, vec2(0.0), k3.y)
+    }
+  }
+  GROW(grown)
+  float miss = best * (1.0 / 32.0);   // what the patch ends with, the mean square of its pixels' difference: the densification's weight
+
+  vec2 u = u0;
+  if (det > 1e-3) {
+    const vec3 inv = vec3(hs.z, -hs.y, hs.x) / det;
+    // The first step's reads are the start's own: its cost comes with them.
+    vec4 e0 = GROWN0(u0), e1 = GROWN1(u0);
+    const vec4 s = sum_group(vec4(DOT8(ax0, ax1, e0, e1), DOT8(ay0, ay1, e0, e1), ADD8(e0, e1), DOT8(e0, e1, e0, e1)));
+    const float at_start = s.w - s.z * s.z * (1.0 / 64.0);
+    vec2 b = s.xy;
+    for (int it = 1;; ++it) {
+      const vec2 du = vec2(inv.x * b.x + inv.y * b.y, inv.y * b.x + inv.z * b.y), nu = u - du;
+      if (max(abs(nu.x - u0.x), abs(nu.y - u0.y)) > 16.0) { u = u0; break; }
+      u = nu;
+      if (it >= pc.c.y || dot(du, du) < 1e-4) break;
+      e0 = GROWN0(u); e1 = GROWN1(u);
+      b = sum_group(vec2(DOT8(ax0, ax1, e0, e1), DOT8(ay0, ay1, e0, e1)));
+    }
+    e0 = GROWN0(u); e1 = GROWN1(u);
+    const vec2 r = sum_group(vec2(ADD8(e0, e1), DOT8(e0, e1, e0, e1)));
+    const float at_end = r.y - r.x * r.x * (1.0 / 64.0), had = min(at_start, at_end);
+    if (at_end > at_start) u = u0;
+    miss = had * (1.0 / 64.0);
+    // The second start: beside what stood still, on the finest level, a patch that still matches badly (4 of 255 a pixel) was started from the
+    // world's motion (a hand the camera nearly carries: standing still misses it by a few pixels and loses the start test). It is solved again from
+    // standing still, and that answer is kept where it matches clearly better.
+    const bool again = beside && pc.p.z >= 1.0 && had > 16.0 * 64.0 && dot(u, u) > 4.0;
+    if (ANY(again)) {
+      vec2 v = vec2(0.0);
+      for (int it = 0; it < 3; ++it) {
+        e0 = ROW0(corner + v * px); e1 = ROW1(corner + v * px);
+        b = sum_group(vec2(DOT8(ax0, ax1, e0, e1), DOT8(ay0, ay1, e0, e1)));
+        v = clamp(v - vec2(inv.x * b.x + inv.y * b.y, inv.y * b.x + inv.z * b.y), vec2(-8.0), vec2(8.0));
+      }
+      e0 = ROW0(corner + v * px); e1 = ROW1(corner + v * px);
+      const vec2 z = sum_group(vec2(ADD8(e0, e1), DOT8(e0, e1, e0, e1)));
+      const float then = z.y - z.x * z.x * (1.0 / 64.0);
+      if (again && then < 0.8 * had) {
+        u = v;
+        grown = vec2(0.0);
+        miss = then * (1.0 / 64.0);
+      }
+    }
+  }
+  if (still) {
+    u = grown = vec2(0.0);
+    miss = in_place;
+  }
+  if (live && lane == 0u) put(pp, u, miss, grown);
+}

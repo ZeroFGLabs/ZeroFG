@@ -7,7 +7,7 @@
 // pc.a = (w, h, out offset A, out offset B) of the new level, pc.b = (w, h, offset A, offset B) of the finer one. The descriptor set binds the finer
 // level's textures and this level's storage views.
 // DF_OPTS bit 0 also writes the legacy buffers; bit 1 builds B only,
-// retaining A from the previous pair without changing B's arithmetic or R16F store.
+// retaining A from the previous pair without changing B's arithmetic or R16F store; bit 2: no HUD cells (the repair finds the HUD in df_vote.comp).
 // RZ+ HUD rule (ZFG_DF_HUD_RULE, 2026-12-08; the owner: replace a pass, do not add one): the first level from the Reals also makes the
 // rule's cells (pc.c.y = cells across | cells down << 16 | pairs since the last update << 28, 0: none). Each invocation takes its 2 x 2 Real pixels' signals (fetched exactly,
 // in the cache its bilinear taps just filled), the workgroup's 8 x 8 = 4 x 4 cells reduce in shared memory, and each cell's run, weight
@@ -81,7 +81,7 @@ void hud_cells(int x, int y, bool inside) {
 void main() {
   int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
   const bool inside = x < pc.a.x && y < pc.a.y;
-  if (pc.c.x == 2 && pc.c.y != 0) hud_cells(x, y, inside);   // uniform: the first level with the rule on
+  if ((DF_OPTS & 4) == 0 && pc.c.x == 2 && pc.c.y != 0) hud_cells(x, y, inside);   // uniform: the first level with the rule on
   if (!inside) return;
   float sa = 0.0, sb = 0.0;
   const bool both = (DF_OPTS & 2) == 0;

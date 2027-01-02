@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The motion repair's densification, one invocation a texel: what the four patches over it say (two or one of them, counted twice, at the picture's border).
+// pc.a = (w, h, 0, 0), pc.b = (patches x, y, this level's flow in the buffer, 8), pc.c.y: the finest level, stored to the flow's texture.
+// DF_OPTS 1: the search was df_patch_r.comp, which leaves behind the patches how well each matches; the other searches do not.
+#define DF_LEVEL_SIZE(T) ivec2(pc.a.x, pc.a.y)
+#include "df_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const bool kOnB = DF_DIR != 0, kOther = DF_DIR == 0;
+#define READ(P) (kOther ? textureLod(texB, P, 0.0).r : textureLod(texA, P, 0.0).r)
+
+void main() {
+  const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= pc.a.x || xy.y >= pc.a.y) return;
+  const int nx = pc.b.x, count = nx * pc.b.y;
+  const ivec2 one = min(xy >> 2, pc.b.xy - 1), zero = max((xy >> 2) - 1, ivec2(0));
+  const int row0 = DF_DIR * count + zero.y * nx, row1 = DF_DIR * count + one.y * nx;
+  const int k0 = row0 + zero.x, k1 = row0 + one.x, k2 = row1 + zero.x, k3 = row1 + one.x;
+  // Each counted by how well it matches at this texel and over its own 8 x 8 (df_patch_r.comp leaves that behind the patches: a patch across an edge, or
+  // one that never found its match, matches badly as a whole though this texel happens to fit).
+  const vec2 s0 = pflow[2 * count + k0], s1 = pflow[2 * count + k1], s2 = pflow[2 * count + k2], s3 = pflow[2 * count + k3];
+  const vec4 miss = DF_OPTS == 0 ? vec4(0.0) : vec4(s0.x, s1.x, s2.x, s3.x);
+  // Away from its middle a patch that grows or turns moves otherwise.
+#define GROWN(S) (DF_OPTS == 0 ? vec2(0.0) : unpackHalf2x16(floatBitsToUint(S.y)) - 1.0)
+#define MOVES(U, J, D) (U + vec2(J.x * D.x - J.y * D.y, J.y * D.x + J.x * D.y))
+  const vec2 d0 = vec2(xy) - 3.5 - vec2(min(4 * zero, pc.a.xy - 8)), d3 = vec2(xy) - 3.5 - vec2(min(4 * one, pc.a.xy - 8)), d1 = vec2(d3.x, d0.y), d2 = vec2(d0.x, d3.y);
+  const vec2 j0 = GROWN(s0), j1 = GROWN(s1), j2 = GROWN(s2), j3 = GROWN(s3);
+  const vec2 u0 = MOVES(pflow[k0], j0, d0), u1 = MOVES(pflow[k1], j1, d1), u2 = MOVES(pflow[k2], j2, d2), u3 = MOVES(pflow[k3], j3, d3);
+  const vec2 px = 1.0 / vec2(pc.a.xy), here = (vec2(xy) + 0.5) * px;
+  const float a0 = kOnB ? texelFetch(texB, xy, 0).r : texelFetch(texA, xy, 0).r;
+  const vec4 there = vec4(READ(here + u0 * px), READ(here + u1 * px), READ(here + u2 * px), READ(here + u3 * px));
+  const vec4 m = 1.0 / (max(vec4(1.0), abs(there - a0)) * (2.0 + miss));
+  vec2 r = (m.x * u0 + m.y * u1 + m.z * u2 + m.w * u3) / (m.x + m.y + m.z + m.w);
+  // Where they do not agree (a motion edge: a still arm over a wall that rushes by) their mean is a motion nobody has: the one nearest to the others is
+  // taken whole. On every level: a mean on a coarse one starts the finer search from nowhere.
+#define OFF(U) dot(U - r, U - r)
+  if (max(max(OFF(u0), OFF(u1)), max(OFF(u2), OFF(u3))) > 1.0) {
+#define FAR(A, B) min(distance(A, B), 16.0)
+    const float d01 = FAR(u0, u1), d02 = FAR(u0, u2), d03 = FAR(u0, u3), d12 = FAR(u1, u2), d13 = FAR(u1, u3), d23 = FAR(u2, u3);
+    const float e0 = m.y * d01 + m.z * d02 + m.w * d03, e1 = m.x * d01 + m.z * d12 + m.w * d13;
+    const float e2 = m.x * d02 + m.y * d12 + m.w * d23, e3 = m.x * d03 + m.y * d13 + m.z * d23;
+    float low = min(e0, e1);
+    r = e1 < e0 ? u1 : u0;
+    if (e2 < low) { low = e2; r = u2; }
+    if (e3 < low) r = u3;
+  }
+  if (pc.c.y != 0) {   // beside it the luma of its own Real there: the guide of the fill
+    if (kOnB) imageStore(flowO1, xy, vec4(r, a0, 0.0)); else imageStore(flowO0, xy, vec4(r, a0, 0.0));
+  } else {
+    flow[pc.b.z + DF_DIR * pc.a.x * pc.a.y + xy.y * pc.a.x + xy.x] = r;
+  }
+}

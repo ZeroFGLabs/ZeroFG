@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -50,13 +51,33 @@
 #ifdef ZFG_DF_DIRECT_RGBA8
 #include "df_final_rgba8.h"
 #include "df_final_phase_rgba8.h"
+#include "df_final_r_rgba8.h"
+#include "df_final_phase_r_rgba8.h"
+#include "df_final_r_nw_rgba8.h"
+#include "df_final_all_r_rgba8.h"
 #include "df_clean_t_rgba8.h"
+#include "df_clean_r_rgba8.h"
 #endif
 #include "df_patch_q.h"
 #include "df_patch_q8.h"
 #include "df_patch_sg.h"
 #include "df_patch_wg.h"
 #include "df_up.h"
+#include "df_cam_r.h"
+#include "df_clean_r.h"
+#include "df_clist_r.h"
+#include "df_dense_r.h"
+#include "df_ends.h"
+#include "df_fill.h"
+#include "df_final_all_r.h"
+#include "df_final_phase_r.h"
+#include "df_final_r.h"
+#include "df_final_r_nw.h"
+#include "df_fine.h"
+#include "df_fine_nw.h"
+#include "df_patch_r.h"
+#include "df_patch_r_nw.h"
+#include "df_vote.h"
 #include "rc3_crop.h"
 
 namespace zerofg {
@@ -110,7 +131,8 @@ constexpr bool kHudApply = ZFG_DF_HUD_APPLY != 0;
 // at a time; the blend's per-pixel gate on |A - B| still guards what changed in between (2: -0.31 ms, HUD gain equal or a hair better on
 // five clips; 4, the default: -0.45 ms, the same again: Arkham 2 HUD +0.500, Arkham 1 +0.972, Katamari +0.101, GoW whole +0.079).
 // ZFG_DF_HUD_REPLACE=1: the rule stands in for RZ+'s per-pixel hold (DF_PRODUCT_OPTS 64: -0.13 ms, the same gain; the rule
-// covers it). Both on: the rule +0.40 ms instead of +0.99. Tried and dropped: the nearest cell (no gain), the blend into the compact
+// covers it). Both on: the rule +0.40 ms instead of +0.99. The motion repair has no cells (HudCells()): its vote finds what stands still
+// on the screen from the letters up (df_vote.comp), every pair, for 3 to 8 % of the pair's time less on the Adreno 840 and a cleaner picture. Tried and dropped: the nearest cell (no gain), the blend into the compact
 // words for the cleanup (-0.30 ms but half the HUD gain: the HUD sits in doubt, and the cleanup smears what the blend held), skipping the
 // cleanup's blend per tile (+0.9 ms on Turnip), the cells reduced by subgroup shuffles instead of shared memory (no gain).
 #ifndef ZFG_DF_HUD_EVERY
@@ -135,8 +157,7 @@ constexpr int kCameraShifts = 25 * 25;  // RZ+: the camera search's candidate sh
 constexpr uint32_t kFlowMaxWidth = 400;
 constexpr float kLoopAt640 = 1.5f;
 constexpr int kStillBar = 20;      // thousandths: where the moving samples disagree and A and B agree in place within this, the place is right
-constexpr int kCutCorrelation = 300;  // thousandths: under this co-located correlation of a small pyramid level the pair is a cut and shows B whole
-constexpr uint32_t kCutLevelWidth = 128;
+constexpr uint32_t kCutLevelWidth = 128;   // the pyramid's level that a scene cut is looked for on (shaders/df/df_cut.comp)
 // Standalone RZ only: direct cleanup args, grouped cut, lazy sharp samples,
 // identity-store elision and texture-only fine flow. Pyramid retention is separate.
 #ifndef ZFG_DF_DENSE_K
@@ -145,7 +166,7 @@ constexpr uint32_t kCutLevelWidth = 128;
 #ifndef ZFG_DF_PRODUCT_DROP
 #define ZFG_DF_PRODUCT_DROP 512   // product bits to clear (ZEROFG_DF_PRODUCT_DROP); 1.3: 512 off, the Advanced VTF Filter retired by Motion R.A.N.G.E.
 #endif
-constexpr int kProductOpts = (31 | 32 | 64 | 128 | 256 | 512) & ~(ZFG_DF_PRODUCT_DROP);  // RZ+ (2026-11-20): 32 the camera start, 64 the HUD hold, 128 the cut over the lit points; 1.2.1: 256 the flow guided by colour (shaders/df/df_common.glsl), 512 the Advanced VTF Filter (Vector Trail Fill): the halo disguised as the background's motion (shaders/df/df_halo.comp, df_clean_t.comp)
+constexpr int kProductOpts = (31 | 32 | 64 | 256 | 512) & ~(ZFG_DF_PRODUCT_DROP);  // RZ+ (2026-11-20): 32 the camera start, 64 the HUD hold; 1.2.1: 256 the flow guided by colour (shaders/df/df_common.glsl), 512 the Advanced VTF Filter (Vector Trail Fill): the halo disguised as the background's motion (shaders/df/df_halo.comp, df_clean_t.comp)
 
 constexpr uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
 
@@ -176,7 +197,7 @@ struct Pass {
   uint32_t stride = 0;  // the passes that bind the Reals or the output: this many sets per frame context, one copy for each
 };
 
-enum class Stage : uint32_t { kCrop, kDown, kDownB, kUp, kPatch, kPatch1, kDense, kDense1, kFinal, kClean, kCList, kCut, kCam, kHalo, kAlt, kCount };
+enum class Stage : uint32_t { kCrop, kDown, kDownB, kUp, kPatch, kPatch1, kDense, kDense1, kFinal, kClean, kCList, kCut, kCam, kHalo, kAlt, kFill, kVote, kFine, kFine1, kEnds, kFinalAll, kCount };
 
 // The push block of every df pass (shaders/df/df_common.glsl).
 struct Push {
@@ -184,6 +205,8 @@ struct Push {
   float p[4] = {};
 };
 static_assert(sizeof(Push) == 64);
+
+constexpr uint32_t kMostPictures = 3;   // one record makes up to this many pictures of a pair at once (x4)
 
 struct Level {
   uint32_t w = 0, h = 0, nx = 1, ny = 1;
@@ -193,7 +216,7 @@ struct Level {
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
  public:
   explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
-      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
+      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), finest_(finest), starts_(starts), product_(product), repair_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
 
   // ---- the RC6 proposal source (DenseFlowSource) ----
   Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
@@ -318,6 +341,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (finest_ == 0 || finest_ >= levels_.size()) return Status::kInvalidArgument;
     VkPhysicalDeviceProperties props{};
     dispatch_.get_physical_device_properties(vulkan_.physical_device, &props);
+    merge_ = repair_ && WavesCount() && props.limits.maxPerStageDescriptorStorageImages >= 6;
     const uint32_t max_size = props.limits.maxImageDimension2D;
     if (width_ > max_size || height_ > max_size || PictureW() > max_size || PictureH() > max_size)
       return Status::kUnsupported;
@@ -325,6 +349,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // A quad workgroup handles eight patches in a flat dispatch. The
     // subgroup and workgroup variants use X and Y separately.
     if (Groups(max_patches_, 8) > max_x) use_quad_ = false;
+    // The repair's search is always the one of eight lanes: where no wave can hold them, a group does.
+    group_lanes_ = repair_ && !use_quad_;
+    use_quad_ = use_quad_ || group_lanes_;
     // The cleanup list can contain every 16x16 tile. Check the worst case
     // before recording an indirect command whose count comes from the GPU.
     grid_cleanup_ = Groups(PictureW(), 16) * Groups(PictureH(), 16) > max_x;
@@ -347,17 +374,46 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 
   // Any phase strictly between the Reals; with `repeat`, another phase of the pair recorded last (only the picture is recorded).
   Status InterpolateAt(VkCommandBuffer command_buffer, const Image& previous, const Image& current, float phase, const Image& output, bool repeat) {
+    const Status status = CheckPicture(previous, current, phase, output);
+    if (status != Status::kSuccess) {
+      InvalidatePyramidCache();
+      return status;
+    }
+    return Record(command_buffer, previous, current, &output, nullptr, nullptr, phase, repeat);
+  }
+
+  uint32_t PicturesTogether() const override { return merge_ && direct_output_ ? kMostPictures : 1u; }
+
+  // Two or three pictures of a pair: the repair's final pass makes them in one dispatch where it can write them all itself.
+  Status InterpolateAll(VkCommandBuffer command_buffer, const Image& previous, const Image& current, const float* phases, const Image* outputs, uint32_t count) override {
+    bool together = merge_ && count >= 2 && count <= kMostPictures;
+    for (uint32_t k = 0; k < count; ++k) {
+      const Status status = CheckPicture(previous, current, phases[k], outputs[k]);
+      if (status != Status::kSuccess) {
+        InvalidatePyramidCache();
+        return status;
+      }
+      together = together && Direct(outputs[k]);
+    }
+    if (!together) return AlgorithmContext::InterpolateAll(command_buffer, previous, current, phases, outputs, count);
+    together_ = {phases, outputs, count};
+    const Status status = Record(command_buffer, previous, current, &outputs[0], nullptr, nullptr, phases[0], pair_repeat_);
+    together_ = {};
+    return status;
+  }
+
+  Status CheckPicture(const Image& previous, const Image& current, float phase, const Image& output) const {
     if (output.image == VK_NULL_HANDLE || output.view == VK_NULL_HANDLE || output.width != width_ || output.height != height_ ||
         output.format != output_format_ || output.layout == VK_IMAGE_LAYOUT_UNDEFINED || output.image == previous.image ||
         output.image == current.image || !std::isfinite(phase)) {
-      InvalidatePyramidCache();
       return Status::kInvalidArgument;
     }
-    if (!(phase > 0.0f && phase < 1.0f)) {
-      InvalidatePyramidCache();
-      return Status::kUnsupported;
-    }
-    return Record(command_buffer, previous, current, &output, nullptr, nullptr, phase, repeat);
+    return phase > 0.0f && phase < 1.0f ? Status::kSuccess : Status::kUnsupported;
+  }
+
+  // The final pass can write this output itself.
+  bool Direct(const Image& output) const {
+    return direct_output_ && (output.usage & VK_IMAGE_USAGE_STORAGE_BIT) && (Features(output_caps_, output.tiling) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
   }
 
   // The frame, or with no output (RC6) only the flow. `repeat`: the pair of the last record again, at another phase (MFG): its pyramid,
@@ -416,6 +472,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 
     phase_ = phase;
     if (output_or_null && !EnsurePicturePipelines(write_direct)) return Status::kVulkanError;
+    if (together_.count) {
+      const Status status = EnsureTogether();
+      if (status != Status::kSuccess) return status;
+    }
     // Another phase of the pair just recorded keeps that record's pyramid banks, flow and crops.
     repeat = repeat && flow_was_ready && output_or_null != nullptr;
     if (!repeat) {
@@ -441,7 +501,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // Keep descriptor infos stable while queuing writes, then update all per-record image bindings in one Vulkan call.
     std::vector<VkDescriptorImageInfo> descriptor_infos;
     std::vector<VkWriteDescriptorSet> descriptor_writes;
-    const size_t descriptor_capacity = levels_.size() * 4 + 16;
+    // The writes point into the infos, so these must never grow: 6 for the final pass, the cleanup and the halo, 4 for the crop, and at most
+    // 5 + 2 + 3 * kMostPictures for the pictures made together.
+    const size_t descriptor_capacity = levels_.size() * 4 + 17 + 3 * kMostPictures;
     descriptor_infos.reserve(descriptor_capacity);
     descriptor_writes.reserve(descriptor_capacity);
     for (Stage stage : {Stage::kDown, Stage::kDownB}) {
@@ -463,7 +525,25 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       QueueSampled(stage, Copy(stage, 0), 14, picture_b ? picture_b->view : view_b,
                    picture_b ? picture_b->layout : layout_b, descriptor_infos, descriptor_writes);
     }
-    if (output_or_null) {
+    if (together_.count) {
+      const uint32_t set = Copy(Stage::kFinalAll, 0), last = together_.count - 1;
+      QueueSampled(Stage::kFinalAll, set, 13, view_a, layout_a, descriptor_infos, descriptor_writes);
+      QueueSampled(Stage::kFinalAll, set, 14, view_b, layout_b, descriptor_infos, descriptor_writes);
+      constexpr uint32_t kOut[kMostPictures] = {20, 18, 21};
+      // With two pictures the third's places hold the second's images: nothing writes them, and they are in the layout the layers ask for.
+      for (uint32_t k = 0; k < kMostPictures; ++k)
+        QueueStorageImage(Stage::kFinalAll, set, kOut[k], together_.outputs[std::min(k, last)].view, descriptor_infos, descriptor_writes);
+      QueueStorageImage(Stage::kFinalAll, set, 12, middle_more_[0].view(), descriptor_infos, descriptor_writes);
+      QueueStorageImage(Stage::kFinalAll, set, 17, middle_more_[last - 1].view(), descriptor_infos, descriptor_writes);
+      for (uint32_t k = 0; k <= last; ++k) {
+        const uint32_t clean = Copy(Stage::kClean, k);
+        if (k) {  // the first one's Reals are queued above
+          QueueSampled(Stage::kClean, clean, 13, view_a, layout_a, descriptor_infos, descriptor_writes);
+          QueueSampled(Stage::kClean, clean, 14, view_b, layout_b, descriptor_infos, descriptor_writes);
+        }
+        QueueStorageImage(Stage::kClean, clean, 20, together_.outputs[k].view, descriptor_infos, descriptor_writes);
+      }
+    } else if (output_or_null) {
       QueueStorageImage(Stage::kClean, Copy(Stage::kClean, 0), 20,
                         write_direct ? output_or_null->view : fallback_output_.view(), descriptor_infos, descriptor_writes);
       QueueStorageImage(Stage::kFinal, Copy(Stage::kFinal, 0), 20,
@@ -475,6 +555,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       QueueSampled(Stage::kCrop, Copy(Stage::kCrop, 1), 0, current.view, current.layout, descriptor_infos, descriptor_writes);
       QueueStorageImage(Stage::kCrop, Copy(Stage::kCrop, 1), 1, tight_[1].view(), descriptor_infos, descriptor_writes);
     }
+    assert(descriptor_infos.size() <= descriptor_capacity);
     if (!descriptor_writes.empty()) {
       dispatch_.update_descriptor_sets(vulkan_.device, uint32_t(descriptor_writes.size()), descriptor_writes.data(), 0, nullptr);
     }
@@ -483,6 +564,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     ProfBegin(command_buffer);
 #endif
     // What the earlier submissions of this queue wrote is visible to this record, and this record's writes do not overtake their reads.
+    // The internal images' layout changes below wait for this barrier too: their source stage is one it ends at (compute).
     MemoryBarrier(command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                   VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -509,20 +591,31 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int ProductOpts() const { return product_ ? (HudRule() && kHudReplace ? kProductOpts & ~64 : kProductOpts) : 0; }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0); }
-  int CleanOpts() const { return grid_cleanup_ ? 2 : 1; }
+  // The repair's list has a byte for each of a tile's two places, up to 256 tiles a side; a larger picture's has two (df_clist_r.comp).
+  int WideList() const { return repair_ && (PictureW() > 4096 || PictureH() > 4096) ? 4 : 0; }
+  int CleanOpts() const { return (grid_cleanup_ ? 2 : 1) | WideList(); }
+  // The repair's final pass counts its doubts once per wave (df_final_r.comp): a ballot in compute shaders. A device without it, and Compat, count them
+  // once per pixel: the same picture, each one in a call of its own.
+  bool WavesCount() const {
+    return backend_ != Backend::kCompat && (capabilities_.subgroup_supported_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0 &&
+           (capabilities_.subgroup_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+  }
+  // The repair's fine look (df_fine.comp) takes the search's waves: eight patches in each.
+  bool FineLook() const { return repair_; }
   bool Phased() const { return std::abs(phase_ - 0.5f) > 0.0001f; }
   bool PerPixelHud() const { return (ProductOpts() & 64) != 0; }
   bool HudRule() const { return product_ && kHudRule && width_ && HudCellsFit(width_, height_, PictureW() / width_); }
+  bool HudCells() const { return HudRule() && !repair_; }   // the repair finds the HUD without them (df_vote.comp)
   // The rule's cells lie on the flow's Reals (the search reads them); the apply maps the picture onto them.
   uint32_t RuleCellsW() const { return Groups(width_, 4); }
   uint32_t RuleCellsH() const { return Groups(height_, 4); }
   // The blend's word for the final pass (pc.c.w) and the cleanup (pc.c.x), df_common.glsl hud_rule_blend: cells across | down << 12 |
-  // the picture's scale over the flow's << 24; 0 = no blend.
+  // the picture's scale over the flow's << 24; 0 = no blend. The repair's vote reads it as a switch.
   int32_t HudBlendWord() const {
     return HudRule() && kHudApply ? int32_t(RuleCellsW() | (RuleCellsH() << 12) | ((PictureW() / width_) << 24)) : 0;
   }
   // The patch search's, the camera's and the finest densification's word for the rule's cells (df_patch_q.comp): 0 = no exclusion. The quad search only.
-  int32_t HudExcludeWord() const { return HudRule() && kHudExclude && use_quad_ ? int32_t(RuleCellsW() | (RuleCellsH() << 16)) : 0; }
+  int32_t HudExcludeWord() const { return HudCells() && kHudExclude && use_quad_ ? int32_t(RuleCellsW() | (RuleCellsH() << 16)) : 0; }
   void InvalidatePyramidCache() {
     pyramid_valid_ = pyramid_reuse_ = false;
     pyramid_a_ = 0;
@@ -531,7 +624,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
   static bool PyramidStage(Stage stage) {
     return stage == Stage::kDown || stage == Stage::kDownB || stage == Stage::kPatch || stage == Stage::kPatch1 ||
-           stage == Stage::kDense || stage == Stage::kDense1 || stage == Stage::kCut || stage == Stage::kCam;
+           stage == Stage::kDense || stage == Stage::kDense1 || stage == Stage::kCut || stage == Stage::kCam ||
+           stage == Stage::kFine || stage == Stage::kFine1;
   }
   uint32_t PyramidSet(uint32_t level) const {
     return level + (retain_pyramid_ ? pyramid_a_ * uint32_t(levels_.size()) : 0u);
@@ -614,17 +708,20 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
     const VkDeviceSize blocks = VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4);
     const BufferPlan buffers[] = {
-        {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
-        {&patch_flow_, VkDeviceSize(max_patches_) * 16},
-        {&middle_, pixels * 4},
+        // Behind the levels' flows, a vector a texel of the finest one: where two motions meet (df_ends.comp).
+        {&flow_, VkDeviceSize(std::max(1u, flow_vectors_) + (repair_ ? levels_[finest_].w * levels_[finest_].h : 0u)) * 8},
+        // The repair's search leaves how well each patch matches behind the patches (df_patch_q.comp).
+        {&patch_flow_, VkDeviceSize(max_patches_) * (repair_ ? 32 : 16)},
+        {&middle_, repair_ ? 16 : pixels * 4},   // the repair's is an image: middle_image_
         {&dummy_, 256},
-        {&clean_, kHeaderBytes + 2 * TileFlagBytes(), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT},
+        {&clean_, merge_ ? kMostPictures * PictureBytes() : kHeaderBytes + VkDeviceSize(TileWords()) * sizeof(uint32_t), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT},
         {&halo_, (ProductOpts() & 512) != 0 ? blocks * 3 * 4 : 4},
 #ifdef ZFG_DF_ALT_PASS
         {&alt_, VkDeviceSize(levels_[finest_].w) * levels_[finest_].h * 4 * 4},
 #endif
         {&hud_runs_, PerPixelHud() ? pixels * 4 : 0},
-        {&rule_cells_, HudRule() ? (VkDeviceSize(RuleCellsW()) * RuleCellsH() * 3 + 8) * 4 : 4},
+        // The rule's cells and numbers; in the repair a word a flow texel, how long something has stood there (df_vote.comp).
+        {&rule_cells_, (HudCells() ? VkDeviceSize(RuleCellsW()) * RuleCellsH() * 3 + 8 : HudRule() ? VkDeviceSize(levels_[finest_].w) * levels_[finest_].h : 1) * 4},
     };
     for (const auto& plan : buffers) {
       if (plan.size > max_range) return Status::kUnsupported;
@@ -641,8 +738,18 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     }
     const Level& finest = levels_[finest_];
     for (OwnedImage& image : flow_image_) {
-      // RGBA16F: rg the flow, b its Real's luma at the texel (the guide of the colour-guided read), a free.
+      // RGBA16F: rg the flow, b its Real's luma at the texel (the guide of the colour-guided read), a the repair's mark (else free).
       const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
+      if (status != Status::kSuccess) return status;
+    }
+    for (OwnedImage& image : fill_image_) {
+      if (!repair_) break;
+      const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
+      if (status != Status::kSuccess) return status;
+    }
+    if (repair_) {
+      const Status status = middle_image_.Create(vulkan_, dispatch_, PictureW(), PictureH(), VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
       if (status != Status::kSuccess) return status;
     }
     Status status = fallback_output_.Create(vulkan_, dispatch_, PictureW(), PictureH(), VK_FORMAT_A2B10G10R10_UNORM_PACK32,
@@ -671,6 +778,19 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     return Status::kSuccess;
   }
 
+  // What only several pictures at once need: made when they are first asked for.
+  Status EnsureTogether() {
+    for (uint32_t k = 1; k < kMostPictures; ++k) {
+      OwnedImage& image = middle_more_[k - 1];
+      if (image.image() != VK_NULL_HANDLE) continue;
+      const Status status = image.Create(vulkan_, dispatch_, PictureW(), PictureH(), VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      if (status != Status::kSuccess) return status;
+      for (uint32_t set = k; set < uint32_t(P(Stage::kClean).sets.size()); set += P(Stage::kClean).stride)
+        BindSampled(Stage::kClean, set, 9, image.view(), VK_IMAGE_LAYOUT_GENERAL);
+    }
+    return Status::kSuccess;
+  }
+
   Status EnsureCropImages() {
     if (tight_[0].image() != VK_NULL_HANDLE) return Status::kSuccess;
     for (OwnedImage& image : tight_) {
@@ -682,7 +802,25 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   // ---- passes ------------------------------------------------------------------------------------------------------------------------------
-  bool CreatePipeline(VkPipelineLayout layout, const uint32_t* code, size_t bytes, int dir, int opts, VkPipeline* pipeline) {
+  bool CreatePipeline(VkPipelineLayout layout, const uint32_t* code, size_t bytes, int dir, int opts, VkPipeline* pipeline, const float* times = nullptr) {
+#ifdef ZFG_DF_PROFILE
+    // The lab's shader swap: ZFG_SPV_DIR/clean.spv, final.spv or final_phase.spv, where present, instead of the built-in one.
+    std::vector<uint32_t> swap;
+    const char* name = code == zerofg_df_clean_t_spv || code == zerofg_df_clean_r_spv ? "clean" : code == zerofg_df_final_spv || code == zerofg_df_final_r_spv ? "final" : code == zerofg_df_final_phase_spv || code == zerofg_df_final_phase_r_spv ? "final_phase" : code == zerofg_df_final_all_r_spv ? "final_all"
+                       : code == zerofg_df_clist_spv || code == zerofg_df_clist_r_spv ? "clist" : code == zerofg_df_fill_spv ? "fill" : code == zerofg_df_vote_spv ? "vote" : code == zerofg_df_fine_spv ? "fine" : nullptr;
+    if (const char* folder = std::getenv("ZFG_SPV_DIR"); folder && name) {
+      char path[512];
+      std::snprintf(path, sizeof(path), "%s/%s.spv", folder, name);
+      if (std::FILE* file = std::fopen(path, "rb")) {
+        uint32_t word;
+        while (std::fread(&word, 4, 1, file) == 1) swap.push_back(word);
+        std::fclose(file);
+        code = swap.data();
+        bytes = swap.size() * 4;
+        std::fprintf(stderr, "df_profile swapped %s\n", path);
+      }
+    }
+#endif
     VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smi.codeSize = bytes;
     smi.pCode = code;
@@ -695,9 +833,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = module;
     cpi.stage.pName = "main";
-    const int spec_values[3] = {dir, opts, ProductOpts()};
-    const VkSpecializationMapEntry spec_entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    const VkSpecializationInfo spec_info{3, spec_entries, sizeof(spec_values), spec_values};
+    int spec_values[6] = {dir, opts, ProductOpts()};
+    if (times) std::memcpy(&spec_values[3], times, 3 * sizeof(float));
+    const VkSpecializationMapEntry spec_entries[6] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}};
+    const VkSpecializationInfo spec_info{times ? 6u : 3u, spec_entries, sizeof(spec_values), spec_values};
     cpi.stage.pSpecializationInfo = &spec_info;
     cpi.layout = layout;
     const VkPipelineCache cache =
@@ -715,18 +854,46 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 #ifdef ZFG_DF_DIRECT_RGBA8
     if (write_direct && output_format_ == VK_FORMAT_R8G8B8A8_UNORM) {
       if ((product_ || kBaseClean) && !rgba8_clean_ &&
-          !CreatePipeline(P(Stage::kClean).layout, zerofg_df_clean_t_rgba8_spv, sizeof(zerofg_df_clean_t_rgba8_spv), 0, CleanOpts(), &rgba8_clean_))
+          !CreateForm(P(Stage::kClean).layout, zerofg_df_clean_t_rgba8_spv, zerofg_df_clean_r_rgba8_spv, CleanOpts(), &rgba8_clean_))
         return false;
+      if (together_.count) return EnsureAll(zerofg_df_final_all_r_rgba8_spv, sizeof(zerofg_df_final_all_r_rgba8_spv));
       if (Phased())
-        return rgba8_phase_ || CreatePipeline(final_pass.layout, zerofg_df_final_phase_rgba8_spv, sizeof(zerofg_df_final_phase_rgba8_spv), 0, FinalOpts(), &rgba8_phase_);
-      return rgba8_final_ || CreatePipeline(final_pass.layout, zerofg_df_final_rgba8_spv, sizeof(zerofg_df_final_rgba8_spv), 0, FinalOpts(), &rgba8_final_);
+        return rgba8_phase_ || (WavesCount() ? CreateForm(final_pass.layout, zerofg_df_final_phase_rgba8_spv, zerofg_df_final_phase_r_rgba8_spv, FinalOpts(), &rgba8_phase_)
+                                             : CreateForm(final_pass.layout, zerofg_df_final_phase_rgba8_spv, zerofg_df_final_r_nw_rgba8_spv, FinalOpts(), &rgba8_phase_));
+      return rgba8_final_ || (WavesCount() ? CreateForm(final_pass.layout, zerofg_df_final_rgba8_spv, zerofg_df_final_r_rgba8_spv, FinalOpts(), &rgba8_final_)
+                                           : CreateForm(final_pass.layout, zerofg_df_final_rgba8_spv, zerofg_df_final_r_nw_rgba8_spv, FinalOpts(), &rgba8_final_));
     }
 #else
     (void)write_direct;
 #endif
+    if (together_.count) return EnsureAll(zerofg_df_final_all_r_spv, sizeof(zerofg_df_final_all_r_spv));
     if (!Phased()) return true;
     return final_pass.phase_pipeline != VK_NULL_HANDLE ||
-           CreatePipeline(final_pass.layout, zerofg_df_final_phase_spv, sizeof(zerofg_df_final_phase_spv), 0, FinalOpts(), &final_pass.phase_pipeline);
+           (WavesCount() ? CreateForm(final_pass.layout, zerofg_df_final_phase_spv, zerofg_df_final_phase_r_spv, FinalOpts(), &final_pass.phase_pipeline)
+                         : CreateForm(final_pass.layout, zerofg_df_final_phase_spv, zerofg_df_final_r_nw_spv, FinalOpts(), &final_pass.phase_pipeline));
+  }
+
+  bool EnsureAll(const uint32_t* code, size_t bytes) {
+    float even[3] = {};   // the usual times are constants of the program: 3 to 6 % less of the pass on an Adreno 840
+    for (uint32_t k = 0; k < together_.count; ++k) even[k] = EvenTime(k);
+    VkPipeline& pipeline = AllPipeline();
+    return pipeline != VK_NULL_HANDLE || CreatePipeline(P(Stage::kFinalAll).layout, code, bytes, int(together_.count), FinalOpts(), &pipeline, Even() ? even : nullptr);
+  }
+
+  // The pictures stand evenly between the two Reals: thirds (x3) or quarters (x4).
+  float EvenTime(uint32_t k) const { return float(k + 1) / float(together_.count + 1); }
+  bool Even() const {
+    for (uint32_t k = 0; k < together_.count; ++k) {
+      if (std::fabs(together_.phases[k] - EvenTime(k)) > 1e-5f) return false;
+    }
+    return true;
+  }
+  VkPipeline& AllPipeline() { return all_pipeline_[Even() ? 1 : 0][together_.count - 2]; }
+
+  // The program as it always was, or the one built for the repair's mark.
+  template <size_t N, size_t M>
+  bool CreateForm(VkPipelineLayout layout, const uint32_t (&plain)[N], const uint32_t (&repaired)[M], int opts, VkPipeline* pipeline) {
+    return repair_ ? CreatePipeline(layout, repaired, sizeof(repaired), 0, opts, pipeline) : CreatePipeline(layout, plain, sizeof(plain), 0, opts, pipeline);
   }
 
   bool MakePass(Pass* pass, const uint32_t* code, size_t bytes, const std::vector<VkDescriptorType>& bindings, uint32_t push_bytes,
@@ -734,7 +901,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
     for (uint32_t i = 0; i < bindings.size(); ++i) {
       VkDescriptorSetLayoutBinding b{};
-      b.binding = i;
+      b.binding = Place(Stage(pass - passes_.data()), i);
       b.descriptorType = bindings[i];
       b.descriptorCount = 1;
       b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -755,7 +922,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (dispatch_.create_pipeline_layout(vulkan_.device, &pl, vulkan_.allocator, &pass->layout) != VK_SUCCESS) {
       return false;
     }
-    if (!CreatePipeline(pass->layout, code, bytes, dir, opts, &pass->pipeline)) {
+    if (code && !CreatePipeline(pass->layout, code, bytes, dir, opts, &pass->pipeline)) {
       return false;
     }
     std::vector<VkDescriptorPoolSize> sizes;
@@ -782,6 +949,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 
   // The df passes share one layout (shaders/df/df_common.glsl): 0..8 and 19 buffers, 9 and 10 the level's textures, 11 and 12 its storage views,
   // 13 and 14 the Reals, 15 and 16 the flow textures, 17 and 18 their storage views; the final pass and the cleanup add 20, the output image, and 25, the cleanup's tiles.
+  // Where each of a df pass's resources (numbered as DfBindings lists them) stands in the shaders' table (df_common.glsl). What is sampled comes first: Turnip
+  // reads a texture in one instruction only from the table's first sixteen places, and further on sets an address and waits for it before every read.
+  static constexpr uint32_t kPlace[] = {8, 9, 6, 7, 10, 11, 12, 13, 14, 4, 5, 15, 16, 0, 1, 2, 3, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+  static uint32_t Place(Stage stage, uint32_t binding) { return stage == Stage::kCrop ? binding : kPlace[binding]; }   // the crop is no df pass
+
   static std::vector<VkDescriptorType> DfBindings(bool with_output, bool with_tiles = false) {
     const VkDescriptorType kSampler = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType kImage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -793,33 +965,62 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     return b;
   }
 
+  // The final pass for several pictures: its last output in the place of the lab's buffer after the output's.
+  static std::vector<VkDescriptorType> AllBindings() {
+    std::vector<VkDescriptorType> b = DfBindings(true, true);
+    b[21] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    return b;
+  }
+
   Status CreatePasses() {
+    const uint32_t pictures = merge_ ? kMostPictures : 1u;
     // Both physical A/B orientations are immutable descriptor tables. Only the
     // Down tables' source Reals are updated, in their existing per-flight copies.
     const uint32_t sets = uint32_t(levels_.size()) * (retain_pyramid_ ? 2u : 1u);
     const VkDescriptorType kSampler = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType kImage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    const uint32_t* patch_code = use_quad_ ? zerofg_df_patch_q8_spv : use_subgroup_ ? zerofg_df_patch_sg_spv : zerofg_df_patch_wg_spv;
-    const size_t patch_bytes = use_quad_ ? sizeof(zerofg_df_patch_q8_spv)
+    const uint32_t* patch_code = group_lanes_ ? zerofg_df_patch_r_nw_spv : use_quad_ && repair_ ? zerofg_df_patch_r_spv : use_quad_ ? zerofg_df_patch_q8_spv : use_subgroup_ ? zerofg_df_patch_sg_spv : zerofg_df_patch_wg_spv;
+    const size_t patch_bytes = group_lanes_ ? sizeof(zerofg_df_patch_r_nw_spv) : use_quad_ && repair_ ? sizeof(zerofg_df_patch_r_spv) : use_quad_ ? sizeof(zerofg_df_patch_q8_spv)
                                : use_subgroup_ ? sizeof(zerofg_df_patch_sg_spv) : sizeof(zerofg_df_patch_wg_spv);
     // Known when a pipeline is built: the direction (the eight-patch search and the densification, one pipeline each), the final pass's form (the texture form, the sharp colour, the compact words, the output written here
     // and the cleanup only around doubts), the densification's weight exponent, the listed cleanup.
     const int final_opts = FinalOpts();
+    const int down_opts = HudCells() ? 0 : 4;
+    const uint32_t* dense_code = repair_ ? zerofg_df_dense_r_spv : zerofg_df_dense_spv;
+    const int dense_opts = !repair_ ? ZFG_DF_DENSE_K : 1;   // the repair's: the patches carry how well they match
+    const size_t dense_bytes = repair_ ? sizeof(zerofg_df_dense_r_spv) : sizeof(zerofg_df_dense_spv);
+    const bool waves = WavesCount();
+    const uint32_t* final_code = !repair_ ? zerofg_df_final_spv : waves ? zerofg_df_final_r_spv : zerofg_df_final_r_nw_spv;
+    const size_t final_bytes = !repair_ ? sizeof(zerofg_df_final_spv) : waves ? sizeof(zerofg_df_final_r_spv) : sizeof(zerofg_df_final_r_nw_spv);
+    const uint32_t* fine_code = group_lanes_ ? zerofg_df_fine_nw_spv : zerofg_df_fine_spv;
+    const size_t fine_bytes = group_lanes_ ? sizeof(zerofg_df_fine_nw_spv) : sizeof(zerofg_df_fine_spv);
+    const uint32_t* clean_code = repair_ ? zerofg_df_clean_r_spv : zerofg_df_clean_t_spv;
+    const size_t clean_bytes = repair_ ? sizeof(zerofg_df_clean_r_spv) : sizeof(zerofg_df_clean_t_spv);
+    const uint32_t* cam_code = repair_ ? zerofg_df_cam_r_spv : zerofg_df_cam_spv;
+    const size_t cam_bytes = repair_ ? sizeof(zerofg_df_cam_r_spv) : sizeof(zerofg_df_cam_spv);
+    const uint32_t* clist_code = repair_ ? zerofg_df_clist_r_spv : zerofg_df_clist_spv;
+    const size_t clist_bytes = repair_ ? sizeof(zerofg_df_clist_r_spv) : sizeof(zerofg_df_clist_spv);
     const bool ok =
         MakePass(&passes_[uint32_t(Stage::kCrop)], zerofg_rc3_crop_spv, sizeof(zerofg_rc3_crop_spv), {kSampler, kImage}, 24, 2 * frame_contexts_) &&
-        MakePass(&passes_[uint32_t(Stage::kDown)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_) &&
-        (!retain_pyramid_ || MakePass(&passes_[uint32_t(Stage::kDownB)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_, 0, 2)) &&
+        MakePass(&passes_[uint32_t(Stage::kDown)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_, 0, down_opts) &&
+        (!retain_pyramid_ || MakePass(&passes_[uint32_t(Stage::kDownB)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_, 0, 2 | down_opts)) &&
         MakePass(&passes_[uint32_t(Stage::kUp)], zerofg_df_up_spv, sizeof(zerofg_df_up_spv), DfBindings(false), 64, 1) &&
         MakePass(&passes_[uint32_t(Stage::kPatch)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 0) &&
         (!use_quad_ || MakePass(&passes_[uint32_t(Stage::kPatch1)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 1)) &&
-        MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, ZFG_DF_DENSE_K) &&
-        MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, ZFG_DF_DENSE_K) &&
-        MakePass(&passes_[uint32_t(Stage::kFinal)], zerofg_df_final_spv, sizeof(zerofg_df_final_spv), DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
-        MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, CleanOpts()) &&
-        MakePass(&passes_[uint32_t(Stage::kCList)], zerofg_df_clist_spv, sizeof(zerofg_df_clist_spv), DfBindings(false, true), 64, 1) &&
+        MakePass(&passes_[uint32_t(Stage::kDense)], dense_code, dense_bytes, DfBindings(false), 64, sets, 0, dense_opts) &&
+        MakePass(&passes_[uint32_t(Stage::kDense1)], dense_code, dense_bytes, DfBindings(false), 64, sets, 1, dense_opts) &&
+        MakePass(&passes_[uint32_t(Stage::kFinal)], final_code, final_bytes, DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
+        MakePass(&passes_[uint32_t(Stage::kClean)], clean_code, clean_bytes, DfBindings(true, true), 64, pictures * frame_contexts_, 0, CleanOpts()) &&
+        (!merge_ || MakePass(&passes_[uint32_t(Stage::kFinalAll)], nullptr, 0, AllBindings(), 64, frame_contexts_)) &&
+        MakePass(&passes_[uint32_t(Stage::kCList)], clist_code, clist_bytes, DfBindings(false, true), 64, 1, 0, WideList()) &&
         MakePass(&passes_[uint32_t(Stage::kCut)], zerofg_df_cut_spv, sizeof(zerofg_df_cut_spv), DfBindings(false, true), 64, sets) &&
-        MakePass(&passes_[uint32_t(Stage::kCam)], zerofg_df_cam_spv, sizeof(zerofg_df_cam_spv), DfBindings(false, true), 64, sets) &&
-        MakePass(&passes_[uint32_t(Stage::kHalo)], zerofg_df_halo_spv, sizeof(zerofg_df_halo_spv), DfBindings(false, true), 64, frame_contexts_)
+        MakePass(&passes_[uint32_t(Stage::kCam)], cam_code, cam_bytes, DfBindings(false, true), 64, sets) &&
+        MakePass(&passes_[uint32_t(Stage::kHalo)], zerofg_df_halo_spv, sizeof(zerofg_df_halo_spv), DfBindings(false, true), 64, frame_contexts_) &&
+        (!repair_ || (MakePass(&passes_[uint32_t(Stage::kFill)], zerofg_df_fill_spv, sizeof(zerofg_df_fill_spv), DfBindings(false), 64, 1) &&
+                      MakePass(&passes_[uint32_t(Stage::kVote)], zerofg_df_vote_spv, sizeof(zerofg_df_vote_spv), DfBindings(false), 64, 1) &&
+                      MakePass(&passes_[uint32_t(Stage::kEnds)], zerofg_df_ends_spv, sizeof(zerofg_df_ends_spv), DfBindings(false), 64, 1))) &&
+        (!FineLook() || (MakePass(&passes_[uint32_t(Stage::kFine)], fine_code, fine_bytes, DfBindings(false), 64, sets, 0) &&
+                         MakePass(&passes_[uint32_t(Stage::kFine1)], fine_code, fine_bytes, DfBindings(false), 64, sets, 1)))
 #ifdef ZFG_DF_ALT_PASS
         && MakePass(&passes_[uint32_t(Stage::kAlt)], zerofg_df_alt_spv, sizeof(zerofg_df_alt_spv), DfBindings(false), 64, 1)
 #endif
@@ -827,7 +1028,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     P(Stage::kCrop).stride = 2;
     P(Stage::kDown).stride = sets;
     if (retain_pyramid_) P(Stage::kDownB).stride = sets;
-    P(Stage::kFinal).stride = P(Stage::kClean).stride = P(Stage::kHalo).stride = 1;
+    P(Stage::kFinal).stride = P(Stage::kHalo).stride = P(Stage::kFinalAll).stride = 1;
+    P(Stage::kClean).stride = pictures;
     return ok ? Status::kSuccess : Status::kVulkanError;
   }
 
@@ -835,11 +1037,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   Pass& P(Stage stage) { return passes_[uint32_t(stage)]; }
   uint32_t Copy(Stage stage, uint32_t set) { return set + P(stage).stride * slot_; }
 
-  void BindBuffer(Stage stage, uint32_t set, uint32_t binding, const OwnedBuffer& buffer) {
-    VkDescriptorBufferInfo info{buffer.buffer(), 0, VK_WHOLE_SIZE};
+  void BindBuffer(Stage stage, uint32_t set, uint32_t binding, const OwnedBuffer& buffer, VkDeviceSize offset = 0) {
+    VkDescriptorBufferInfo info{buffer.buffer(), offset, VK_WHOLE_SIZE};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
+    write.dstBinding = Place(stage, binding);
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     write.pBufferInfo = &info;
@@ -850,7 +1052,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     VkDescriptorImageInfo info{sampler_, view, layout};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
+    write.dstBinding = Place(stage, binding);
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &info;
@@ -861,7 +1063,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     VkDescriptorImageInfo info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
+    write.dstBinding = Place(stage, binding);
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     write.pImageInfo = &info;
@@ -873,7 +1075,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     infos.push_back({sampler_, view, layout});
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
+    write.dstBinding = Place(stage, binding);
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &infos.back();
@@ -885,7 +1087,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     infos.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
+    write.dstBinding = Place(stage, binding);
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     write.pImageInfo = &infos.back();
@@ -896,7 +1098,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   // level's) and level l's storage views. The internal images stay in GENERAL (written and sampled).
   void BindStaticDescriptors() {
     const VkImageLayout general = VK_IMAGE_LAYOUT_GENERAL;
-    for (Stage stage : {Stage::kDown, Stage::kDownB, Stage::kUp, Stage::kPatch, Stage::kPatch1, Stage::kDense, Stage::kDense1, Stage::kFinal, Stage::kClean, Stage::kCList, Stage::kCut, Stage::kCam, Stage::kHalo, Stage::kAlt}) {
+    for (Stage stage : {Stage::kDown, Stage::kDownB, Stage::kUp, Stage::kPatch, Stage::kPatch1, Stage::kDense, Stage::kDense1, Stage::kFinal, Stage::kFinalAll, Stage::kClean, Stage::kCList, Stage::kCut, Stage::kCam, Stage::kHalo, Stage::kAlt, Stage::kFill, Stage::kVote, Stage::kFine, Stage::kFine1, Stage::kEnds}) {
       const uint32_t per_copy = P(stage).stride ? P(stage).stride : uint32_t(P(stage).sets.size());
       for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) {
         // Binding 1 is the legacy FP32 pyramid. Down uses textures (pc.c.x = 1 or 2)
@@ -905,7 +1107,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         BindBuffer(stage, set, 2, flow_);
         BindBuffer(stage, set, 3, patch_flow_);
         BindBuffer(stage, set, 19, middle_);
-        const uint32_t entry = set % per_copy;
+        const uint32_t entry = stage == Stage::kClean ? 0u : set % per_copy;
         const bool oriented = retain_pyramid_ && PyramidStage(stage);
         const uint32_t one = oriented ? entry % uint32_t(levels_.size()) : entry;
         const uint32_t a_bank = oriented ? entry / uint32_t(levels_.size()) : 0u;
@@ -915,17 +1117,21 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         BindSampled(stage, set, 10, PyramidBank(1u - a_bank, in).view(), general);
         BindStorageImage(stage, set, 11, PyramidBank(a_bank, level).view());
         BindStorageImage(stage, set, 12, PyramidBank(1u - a_bank, level).view());
-        BindSampled(stage, set, 15, flow_image_[0].view(), general);
-        BindSampled(stage, set, 16, flow_image_[1].view(), general);
-        BindStorageImage(stage, set, 17, flow_image_[0].view());
-        BindStorageImage(stage, set, 18, flow_image_[1].view());
+        // The repair goes through images of its own and comes back: everything after it reads the flow where it always was.
+        const OwnedImage* read = stage == Stage::kVote ? fill_image_ : flow_image_;
+        const OwnedImage* write = stage == Stage::kFill ? fill_image_ : flow_image_;
+        BindSampled(stage, set, 15, read[0].view(), general);
+        BindSampled(stage, set, 16, read[1].view(), general);
+        BindStorageImage(stage, set, 17, write[0].view());
+        BindStorageImage(stage, set, 18, write[1].view());
         // The Reals' bindings get valid placeholders until the first Interpolate writes them (passes that never read them keep these).
         BindSampled(stage, set, 13, PyramidBank(a_bank, level).view(), general);
         BindSampled(stage, set, 14, PyramidBank(1u - a_bank, level).view(), general);
       }
     }
-    for (Stage stage : {Stage::kFinal, Stage::kClean, Stage::kCList, Stage::kHalo})
-      for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 25, clean_);
+    for (Stage stage : {Stage::kFinal, Stage::kFinalAll, Stage::kClean, Stage::kCList, Stage::kHalo})
+      for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set)
+        BindBuffer(stage, set, 25, clean_, stage == Stage::kClean ? VkDeviceSize(set % P(stage).stride) * PictureBytes() : 0);   // each picture's own counts and list
     // 1.2.1: the halo disguise's decisions, written by df_halo and read by the cleanup (binding 4, the lab's scratch).
     for (Stage stage : {Stage::kClean, Stage::kHalo})
       for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 4, halo_);
@@ -940,19 +1146,29 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (PerPixelHud())
       for (uint32_t set = 0; set < uint32_t(P(Stage::kFinal).sets.size()); ++set) BindBuffer(Stage::kFinal, set, 5, hud_runs_);
     // The HUD rule's cells are made by the pyramid's first level (df_down.comp) into binding 7.
-    if (HudRule())
+    if (HudCells())
       for (Stage stage : {Stage::kDown, Stage::kDownB})
         for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 7, rule_cells_);
-    // The blend, fused into the final pass's and the cleanup's stores, reads the cells' weights in binding 7 too.
+    // The blend, fused into the final pass's and the cleanup's stores, reads the cells' weights in binding 7 too; the repair's vote keeps its own words there.
     if (HudBlendWord() != 0)
-      for (Stage stage : {Stage::kFinal, Stage::kClean})
+      for (Stage stage : {Stage::kFinal, Stage::kFinalAll, Stage::kClean, Stage::kVote})
         for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 7, rule_cells_);
     // The HUD rule's exclusion: the patch search and the camera read the cells' weights in binding 7 (the lab's density, the dummy here).
     if (HudExcludeWord() != 0)
-      for (Stage stage : {Stage::kPatch, Stage::kPatch1, Stage::kCam, Stage::kDense, Stage::kDense1})
+      for (Stage stage : {Stage::kPatch, Stage::kPatch1, Stage::kCam, Stage::kDense, Stage::kDense1, Stage::kFine, Stage::kFine1})
         for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 7, rule_cells_);
-    for (Stage stage : {Stage::kFinal, Stage::kClean})
+    // The fine look starts from what the last pair's repair said on its B, too.
+    for (Stage stage : {Stage::kFine, Stage::kFine1})
+      for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindSampled(stage, set, 14, fill_image_[1].view(), general);
+    for (Stage stage : {Stage::kFinal, Stage::kFinalAll, Stage::kClean})
       for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindStorageImage(stage, set, 20, fallback_output_.view());
+    // What the repair's clean-up blurs: the final pass writes it in the place of the pyramid's level, the clean-up reads it there. An image, for the
+    // Adreno packs what it writes to one: as a buffer it was a tenth of the final pass.
+    if (repair_) {
+      for (Stage stage : {Stage::kFinal, Stage::kFinalAll})
+        for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindStorageImage(stage, set, 11, middle_image_.view());
+      for (uint32_t set = 0; set < uint32_t(P(Stage::kClean).sets.size()); ++set) BindSampled(Stage::kClean, set, 9, middle_image_.view(), general);
+    }
   }
 
   // ---- recording ---------------------------------------------------------------------------------------------------------------------------
@@ -1004,7 +1220,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (push_bytes) dispatch_.cmd_push_constants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push);
     dispatch_.cmd_dispatch(cmd, std::max(1u, gx), std::max(1u, gy), gz);
 #ifdef ZFG_DF_PROFILE
-    ProfMark(cmd, uint8_t(stage));
+    ProfMark(cmd, uint8_t(stage == Stage::kFinalAll ? Stage::kFinal : stage));
 #endif
   }
 
@@ -1015,7 +1231,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     } push{{int32_t(rect.x), int32_t(rect.y)}, {int32_t(width_), int32_t(height_)}, {int32_t(width_), int32_t(height_)}};
     static_assert(sizeof(CropPush) == 24);
     for (uint32_t s = 0; s < 2; ++s) {
-      ImageBarrier(cmd, tight_[s].image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+      ImageBarrier(cmd, tight_[s].image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
                    kCompute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
       Dispatch(cmd, Stage::kCrop, s, &push, sizeof(push), Groups(width_, 8), Groups(height_, 8));
       ImageBarrier(cmd, tight_[s].image(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kCompute,
@@ -1028,6 +1244,16 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   VkDeviceSize TileFlagBytes() const {
     return VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * sizeof(uint32_t);
   }
+  // The clean-up's words after the header: one a tile (the marks), then the list, one more a tile; the repair's list has four a tile, from a whole
+  // vector on (df_clist_r.comp).
+  uint32_t TileWords() const {
+    const uint32_t tiles = Groups(PictureW(), 16) * Groups(PictureH(), 16);
+    return repair_ ? 4 * (Groups(tiles, 4) + tiles) : 2 * tiles;
+  }
+
+  // The repair's clean-up words are there once for each picture that one record can make (the final pass marks them all before the first clean-up): a picture's
+  // start at a multiple of 256 bytes, where any device lets a descriptor begin.
+  VkDeviceSize PictureBytes() const { return (kHeaderBytes + VkDeviceSize(TileWords()) * sizeof(uint32_t) + 255) & ~VkDeviceSize(255); }
 
   // The flow unless this is another phase of the pair just recorded, then the picture (RC6: only the flow).
   void RecordFrame(VkCommandBuffer cmd, const Image* output_or_null, bool write_direct, bool flow) {
@@ -1045,19 +1271,28 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       if (!pyramid_reuse_ || pyramid_a_ != 0) internal.push_back(pyr_a_[l].image());
       if (!pyramid_reuse_ || pyramid_a_ != 1) internal.push_back(pyr_b_[l].image());
     }
-    internal.push_back(flow_image_[0].image());
-    internal.push_back(flow_image_[1].image());
     for (VkImage image : internal) {
-      ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, kCompute,
+      ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, kCompute,
                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
+    // The search starts from the last pair's flow, and the repair from what it said then: with a last pair these images keep what they hold.
+    const auto carry = [&](const OwnedImage& image, bool holds) {
+      ImageBarrier(cmd, image.image(), holds ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kCompute,
+                   holds ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : VK_ACCESS_2_NONE, kCompute,
+                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    };
+    repaired_last_ = repaired_last_ && have_last_;
+    for (const OwnedImage& image : flow_image_) carry(image, have_last_);
+    if (repair_)
+      for (const OwnedImage& image : fill_image_) carry(image, repaired_last_);
 
     // RZ+ HUD rule, first: its cells come out of the pyramid's first level (df_down.comp; the owner, 2026-12-08: replace a pass, do not add
-    // one), their runs advancing once per pair, before the camera and the patch search. Once: the runs at 0 and the rule's numbers.
+    // one), their runs advancing once per pair, before the camera and the patch search. Once: the runs at 0 and the rule's numbers; in the repair, nothing
+    // that has stood anywhere yet.
     if (HudRule() && !rule_cells_zeroed_) {
       const VkDeviceSize numbers = VkDeviceSize(3) * RuleCellsW() * RuleCellsH() * 4;
-      dispatch_.cmd_fill_buffer(cmd, rule_cells_.buffer(), 0, numbers, 0);
-      for (int k = 0; k < 8; ++k) {
+      dispatch_.cmd_fill_buffer(cmd, rule_cells_.buffer(), 0, HudCells() ? numbers : VK_WHOLE_SIZE, 0);
+      for (int k = 0; HudCells() && k < 8; ++k) {
         uint32_t bits;
         std::memcpy(&bits, &hud_params_[size_t(k)], sizeof(bits));
         dispatch_.cmd_fill_buffer(cmd, rule_cells_.buffer(), numbers + VkDeviceSize(k) * 4, 4, bits);
@@ -1073,12 +1308,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       q.a[0] = int32_t(c.w); q.a[1] = int32_t(c.h);
       q.b[0] = int32_t(f.w); q.b[1] = int32_t(f.h);
       q.c[0] = l == 1 ? 2 : 1;
-      if (l == 1 && HudRule() && rule_pair_ % kHudEvery == 0)   // the HUD rule's cells (df_down.comp)
+      if (l == 1 && HudCells() && rule_pair_ % kHudEvery == 0)   // the HUD rule's cells (df_down.comp)
         q.c[1] = int32_t(RuleCellsW() | (RuleCellsH() << 16) | (kHudEvery << 28));
       Dispatch(cmd, pyramid_reuse_ ? Stage::kDownB : Stage::kDown, PyramidSet(uint32_t(l)), &q, sizeof(q), Groups(c.w, 8), Groups(c.h, 8));
       ComputeBarrier(cmd);
     }
-    if (HudRule()) ++rule_pair_;
+    if (HudCells()) ++rule_pair_;
     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
     const int top = int(levels_.size()) - 1;
     // The patch search binds the camera header even in a DenseFlowSource
@@ -1086,6 +1321,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // never after it. A flow-only request needs no picture cleanup.
     if (product_ || (picture && kBaseClean)) {
       dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, kHeaderBytes + TileFlagBytes(), 0);
+      for (uint32_t k = 1; k < together_.count; ++k) dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), k * PictureBytes(), kHeaderBytes + TileFlagBytes(), 0);
       if (PerPixelHud() && !hud_runs_zeroed_) {
         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);
         hud_runs_zeroed_ = true;
@@ -1108,12 +1344,15 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         up.b[0] = int32_t(C.w); up.b[1] = int32_t(C.h); up.b[2] = C.flow0; up.b[3] = C.flow1;
       }
       up.c[0] = l == top ? 1 : 0;
-      Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
-      ComputeBarrier(cmd);
+      const bool reads_up = repair_;   // the repair's search reads the coarser level's flow itself (df_patch_r.comp)
+      if (!reads_up) {
+        Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
+        ComputeBarrier(cmd);
+      }
       Push patch;
       patch.a[0] = int32_t(L.w); patch.a[1] = int32_t(L.h);
       patch.a[2] = HudExcludeWord(); patch.a[3] = 1 << l;   // the HUD rule's exclusion (0: off)
-      patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = L.flow0; patch.b[3] = kPatch;
+      patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = !reads_up ? L.flow0 : l < top ? up.b[2] : -1; patch.b[3] = kPatch;
       patch.c[0] = kStride; patch.c[1] = product_ ? kProductIterations : kIterations; patch.c[2] = 1;
       if (starts_ && l <= int(finest_) + kStartLevels) {
         patch.p[0] = 1.0f;
@@ -1128,8 +1367,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       // carried a thin wire in front of it (raycaster wires -1.6 dB); the coarse levels keep its reach (canonical_extreme +1.7).
       if (product_ && l > int(finest_) + kCameraFineLevels) patch.c[3] = int32_t(levels_[size_t(top)].w);
       if (use_quad_) {
-        Dispatch(cmd, Stage::kPatch, PyramidSet(uint32_t(l)), &patch, sizeof(patch), (L.nx * L.ny + 7) / 8, 1);
-        Dispatch(cmd, Stage::kPatch1, PyramidSet(uint32_t(l)), &patch, sizeof(patch), (L.nx * L.ny + 7) / 8, 1);
+        const uint32_t gx = group_lanes_ ? L.nx : (L.nx * L.ny + 7) / 8, gy = group_lanes_ ? L.ny : 1;
+        Dispatch(cmd, Stage::kPatch, PyramidSet(uint32_t(l)), &patch, sizeof(patch), gx, gy);
+        Dispatch(cmd, Stage::kPatch1, PyramidSet(uint32_t(l)), &patch, sizeof(patch), gx, gy);
       } else {
         Dispatch(cmd, Stage::kPatch, PyramidSet(uint32_t(l)), &patch, sizeof(patch), L.nx, L.ny, 2);
       }
@@ -1158,8 +1398,22 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
 #endif
       ComputeBarrier(cmd);
     }
+    // The fine look (df_fine.comp): where the finest level's patches match badly, one of a quarter their area, on the next finer level.
+    if (FineLook() && finest_ > 1) {
+      const Level& F = levels_[finest_];
+      const Level& half = levels_[finest_ - 1];
+      Push fine;
+      fine.a[0] = int32_t(half.w); fine.a[1] = int32_t(half.h);
+      fine.b[0] = int32_t(F.nx); fine.b[1] = int32_t(F.ny); fine.b[2] = int32_t(Groups(F.w, 4)); fine.b[3] = int32_t(Groups(F.h, 4));
+      fine.c[2] = repaired_last_ ? 1 : 0;
+      const uint32_t waves = Groups(F.w, 16) * Groups(F.h, 8);
+      Dispatch(cmd, Stage::kFine, PyramidSet(finest_ - 1), &fine, sizeof(fine), waves, 1);
+      Dispatch(cmd, Stage::kFine1, PyramidSet(finest_ - 1), &fine, sizeof(fine), waves, 1);
+      ComputeBarrier(cmd);
+    }
 
     have_last_ = true;
+    if (!picture) repaired_last_ = false;   // no repair follows: its images stay with an older pair
   }
 
   // The picture at the record's phase from the pair's flow: once per generated frame.
@@ -1169,10 +1423,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // The output (or the internal image that is blitted to it): the final pass writes it, the cleanup goes back over the tiles with a doubt within reach.
     VkImage target = write_direct ? output.image : fallback_output_.image();
     if (write_direct) {
-      ImageBarrier(cmd, target, output.layout, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+      for (uint32_t k = 0; k < std::max(1u, together_.count); ++k) {
+        const Image& one = k ? together_.outputs[k] : output;
+        ImageBarrier(cmd, one.image, one.layout, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+      }
     } else {
-      ImageBarrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, kCompute,
+      ImageBarrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, kCompute,
                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
     // The final pass writes every pixel; the cleanup then redoes the tiles with a doubt. Zero's base without it (kBaseClean) records neither
@@ -1184,6 +1441,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         // the indirect arguments, count and tile flags for each picture.
         dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 5 * sizeof(uint32_t), 0);
         dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), kHeaderBytes, TileFlagBytes(), 0);
+        for (uint32_t k = 1; k < together_.count; ++k) dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), k * PictureBytes(), kHeaderBytes + TileFlagBytes(), 0);
       } else {
         dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, kHeaderBytes + TileFlagBytes(), 0);
       }
@@ -1199,7 +1457,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       }
       Push cut;
       cut.a[0] = int32_t(levels_[level].w); cut.a[1] = int32_t(levels_[level].h);
-      cut.b[0] = kCutCorrelation;
+      cut.b[1] = int32_t(levels_[finest_].w);   // the finest flow is in its level's pixels
       Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), Groups(levels_[level].w, 8), Groups(levels_[level].h, 8));
 #if defined(ZFG_DF_ALT_PASS) && !defined(ZFG_DF_ALT_PATCH)
       // Lab EDGE_CAND 6: the alternative motions beside the cut's first dispatch (both read only the pair's flow and pyramid), sharing its
@@ -1210,10 +1468,26 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       alt.a[0] = int32_t(gw); alt.a[1] = int32_t(gh); alt.a[2] = (1 << finest_) * int32_t(PictureW() / width_);
       Dispatch(cmd, Stage::kAlt, 0, &alt, sizeof(alt), Groups(gw, 8), Groups(gh, 8));
 #endif
+      // The repair in two steps beside the cut's two (neither reads what the other writes), so it brings no barrier of its own.
+      Push repair;
+      const uint32_t rx = Groups(levels_[finest_].w, 8), ry = Groups(levels_[finest_].h, 8);
+      repair.a[0] = int32_t(levels_[finest_].w); repair.a[1] = int32_t(levels_[finest_].h);
+      repair.a[2] = (1 << finest_) * int32_t(PictureW() / width_);
+      repair.c[0] = int32_t(pyramid_a_);   // the vote reads the pyramid's first level from a set that does not change: which Real is in it
+      repair.c[2] = repaired_last_ ? 1 : 0;
+      repair.c[3] = HudBlendWord();   // is the HUD held: what stands still on the screen is not the world's to move
+      if (repair_) Dispatch(cmd, Stage::kFill, 0, &repair, sizeof(repair), rx, ry);
       ComputeBarrier(cmd);
       cut.a[2] = 1;
       Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), 1, 1);
+      if (repair_) Dispatch(cmd, Stage::kVote, 0, &repair, sizeof(repair), rx, ry);
+      repaired_last_ = repair_;
       ComputeBarrier(cmd);
+      if (repair_) {   // where two motions meet, once for all the pair's pictures
+        repair.b[0] = int32_t(flow_vectors_);
+        Dispatch(cmd, Stage::kEnds, 0, &repair, sizeof(repair), rx, ry);
+        ComputeBarrier(cmd);
+      }
     }
     // The middle picture (the texture form, the sharp colour, the compact words for the cleanup).
     const Level& F = levels_[finest_];
@@ -1222,12 +1496,16 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const int picture_scale = int(PictureW() / width_);
     fin.a[0] = int32_t(PictureW()); fin.a[1] = int32_t(PictureH()); fin.a[2] = 1; fin.a[3] = (1 << finest_) * picture_scale;
     fin.b[0] = int32_t(F.w); fin.b[1] = int32_t(F.h); fin.b[2] = F.flow0; fin.b[3] = F.flow1;
+    if (repair_) {
+      fin.b[2] = int32_t(flow_vectors_);                            // where two motions meet (df_ends.comp)
+      fin.c[0] = int32_t(pyramid_a_) | (picture_scale << 1);        // its sharpness: which bank of the pyramid is A's, and the pyramid's scale
+    }
     fin.c[1] = kStillBar;
     // RZ+ HUD hold: the pair's stamp (from 1), and on its first picture the runs advance.
     if (product_ && first) ++hud_pair_;
     fin.c[2] = product_ ? int32_t((hud_pair_ << 1) | (first ? 1u : 0u)) : 0;
     fin.c[3] = HudBlendWord();   // the HUD rule's blend at the store (0: none; the shader reads nothing else here)
-    fin.p[0] = 0.0f;  /* free: the warps are weighted by time alone (F0) */ fin.p[1] = kDisagreement; fin.p[2] = product_ ? kLoopAt640 * float(width_) / 640.0f : kLoop * float(picture_scale); fin.p[3] = Phased() ? phase_ : 1.0f;
+    fin.p[0] = 0.0f;  /* free: the warps are weighted by time alone (F0) */ fin.p[1] = kDisagreement; fin.p[2] = product_ ? kLoopAt640 * float(width_) / 640.0f : kLoop * float(picture_scale); fin.p[3] = Phased() || (repair_ && !WavesCount()) ? phase_ : 1.0f;
     VkPipeline final_pipeline = Phased() ? P(Stage::kFinal).phase_pipeline : P(Stage::kFinal).pipeline;
     VkPipeline clean_pipeline = P(Stage::kClean).pipeline;
 #ifdef ZFG_DF_DIRECT_RGBA8
@@ -1236,12 +1514,25 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       clean_pipeline = rgba8_clean_;
     }
 #endif
-    Dispatch(cmd, Stage::kFinal, 0, &fin, sizeof(fin), Groups(PictureW(), 8), Groups(PictureH(), 8), 1, final_pipeline);
+    const uint32_t pictures = std::max(1u, together_.count);
+    for (uint32_t k = 0; repair_ && k < pictures; ++k)
+      ImageBarrier(cmd, k ? middle_more_[k - 1].image() : middle_image_.image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kCompute, VK_ACCESS_2_NONE, kCompute,
+                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    if (together_.count) {
+      fin.a[2] = int32_t(PictureBytes() / sizeof(uint32_t));
+      fin.p[3] = together_.phases[0];
+      fin.p[0] = together_.phases[1];
+      if (pictures > 2) std::memcpy(&fin.c[1], &together_.phases[2], sizeof(float));
+      final_pipeline = AllPipeline();
+    }
+    Dispatch(cmd, together_.count ? Stage::kFinalAll : Stage::kFinal, 0, &fin, sizeof(fin), Groups(PictureW(), 8), Groups(PictureH(), 8), 1, final_pipeline);
     ComputeBarrier(cmd);
 
     Push tiles;
     tiles.a[0] = int32_t(PictureW()); tiles.a[1] = int32_t(PictureH());
-    if (cleanup) Dispatch(cmd, Stage::kCList, 0, &tiles, sizeof(tiles), Groups(Groups(PictureW(), 16), 8), Groups(Groups(PictureH(), 16), 8));
+    tiles.p[0] = kCleanLow;   // the repair's list takes the tiles where the clean-up would act
+    if (repair_) tiles.a[2] = int32_t(PictureBytes() / sizeof(uint32_t));
+    if (cleanup) Dispatch(cmd, Stage::kCList, 0, &tiles, sizeof(tiles), Groups(Groups(PictureW(), 16), 8), Groups(Groups(PictureH(), 16), 8), pictures);
     if (cleanup && (ProductOpts() & 1) == 0) {
       ComputeBarrier(cmd);
       tiles.a[2] = 1;
@@ -1264,23 +1555,31 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     clean.p[0] = kCleanLow; clean.p[1] = kCleanHigh;
     clean.b[0] = fin.a[3];                                                    // the flow's scale, as the final pass reads it
     clean.b[1] = phase_milli;                                                 // the output's time between A and B
+    clean.b[2] = fin.b[0]; clean.b[3] = fin.b[1];                             // the flow's size
     clean.c[0] = HudBlendWord();                                              // the HUD rule's blend at the store
-    if (cleanup) {
+    for (uint32_t k = 0; cleanup && k < pictures; ++k) {   // each picture's own: none reads what another writes
       Pass& pass = P(Stage::kClean);
       dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clean_pipeline);
-      dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[pass.stride * slot_], 0, nullptr);
+      dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[Copy(Stage::kClean, k)], 0, nullptr);
       dispatch_.cmd_push_constants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clean), &clean);
+#ifdef ZFG_DF_PROFILE
+      if (prof_begin_query_) prof_begin_query_(cmd, prof_count_pool_, slot_ % kProfSlots, 0);
+#endif
       if (grid_cleanup_)
         dispatch_.cmd_dispatch(cmd, Groups(PictureW(), 16), Groups(PictureH(), 16), 1);
       else
-        cmd_dispatch_indirect_(cmd, clean_.buffer(), 0);
+        cmd_dispatch_indirect_(cmd, clean_.buffer(), k * PictureBytes());
 #ifdef ZFG_DF_PROFILE
+      if (prof_begin_query_) prof_end_query_(cmd, prof_count_pool_, slot_ % kProfSlots);
       ProfMark(cmd, uint8_t(Stage::kClean));
 #endif
     }
     if (write_direct) {
-      ImageBarrier(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, output.layout, kCompute, VK_ACCESS_2_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+      for (uint32_t k = 0; k < pictures; ++k) {
+        const Image& one = k ? together_.outputs[k] : output;
+        ImageBarrier(cmd, one.image, VK_IMAGE_LAYOUT_GENERAL, one.layout, kCompute, VK_ACCESS_2_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+      }
     } else {
       ImageBarrier(cmd, fallback_output_.image(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kCompute,
                    VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1326,10 +1625,16 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     initialized_ = false;
     InvalidatePyramidCache();
     if (vulkan_.device == VK_NULL_HANDLE || dispatch_.get_device_proc_addr == nullptr) return;
+    for (auto& form : all_pipeline_) {
+      for (VkPipeline& pipeline : form) {
+        if (pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pipeline, vulkan_.allocator);
+        pipeline = VK_NULL_HANDLE;
+      }
+    }
     for (Pass& pass : passes_) DestroyPass(&pass);
     for (OwnedImage& image : pyr_a_) image.Destroy(vulkan_, dispatch_);
     for (OwnedImage& image : pyr_b_) image.Destroy(vulkan_, dispatch_);
-    for (OwnedImage* image : {&flow_image_[0], &flow_image_[1], &fallback_output_, &tight_[0], &tight_[1]}) {
+    for (OwnedImage* image : {&flow_image_[0], &flow_image_[1], &fill_image_[0], &fill_image_[1], &middle_image_, &middle_more_[0], &middle_more_[1], &fallback_output_, &tight_[0], &tight_[1]}) {
       image->Destroy(vulkan_, dispatch_);
     }
     for (OwnedBuffer* buffer : {&flow_, &patch_flow_, &middle_, &dummy_, &clean_, &hud_runs_, &halo_, &rule_cells_}) buffer->Destroy(vulkan_, dispatch_);
@@ -1349,12 +1654,21 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   VkExtent2D requested_picture_{};
   uint32_t picture_w_ = 0, picture_h_ = 0;  // the picture's size when it is not the flow's Reals' size (RC7)
   bool product_ = false;       // RC5 itself: the flow's grid and the loop's limit follow the resolution
+  bool repair_ = false;        // every Interpolator (not the DenseFlowSource): df_fill and df_vote after the solve, and the programs built to read their mark
+  bool repaired_last_ = false; // fill_image_ holds the last pair's repair
   bool have_last_ = false;     // the flow images hold last pair's answer
   uint64_t start_sequence_ = 0;  // the B (Image::sequence) of the pair that answer is from; 0 unknown
   bool flow_ready_ = false;    // the last record succeeded: its pyramid, flow and crops can serve another phase of its pair
   float phase_ = 0.5f;         // the record's phase (MFG); the final pass's phase form away from 0.5
   float picture_phase_ = 0.5f;  // SetPicturePhase, for the next RecordPicture / RecordPictureFrom
   bool picture_repeat_ = false, pair_repeat_ = false;
+  struct Together {
+    const float* phases = nullptr;
+    const Image* outputs = nullptr;
+    uint32_t count = 0;
+  } together_;   // the pictures of the record being made, where it makes several at once (InterpolateAll)
+  bool merge_ = false;           // it can: the repair's final pass, on a device that lets a pass write as many images
+  VkPipeline all_pipeline_[2][kMostPictures - 1] = {};   // any times; the even ones, built in
   bool retain_pyramid_ = false;  // enabled explicitly by standalone RZ and the RC7 source owner
   struct PyramidIdentity {
     uint64_t sequence = 0;
@@ -1368,6 +1682,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   bool initialized_ = false;
   bool use_subgroup_ = false;
   bool use_quad_ = false;
+  bool group_lanes_ = false;     // the repair's eight lanes are a group's, not a wave's: Compat, or no shuffle on the device
   bool grid_cleanup_ = false;
   bool direct_output_ = false;
 #ifdef ZFG_DF_DIRECT_RGBA8
@@ -1386,6 +1701,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   OwnedBuffer alt_;                        // lab EDGE_CAND 6: the alternative motion per flow texel (F01, F10)
 #endif
   OwnedImage flow_image_[2];               // the finest solved flow per direction (RGBA16F: the flow, the guide luma)
+  OwnedImage fill_image_[2];               // the flow between the repair's two steps (repair_)
+  OwnedImage middle_image_;                // the repair: the picture as its clean-up reads it, the two bits left for the HUD's share
+  OwnedImage middle_more_[kMostPictures - 1];   // and the other pictures' of one record (made when first asked for)
   OwnedImage fallback_output_;             // the output when it cannot be written directly (then blitted)
   OwnedImage tight_[2];                    // cropped copies of A and B (allocated on first use)
   OwnedBuffer flow_, patch_flow_, middle_, dummy_, clean_, halo_;
@@ -1429,6 +1747,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   std::array<double, size_t(Stage::kCount)> prof_sum_{};
   std::array<uint32_t, size_t(Stage::kCount)> prof_cnt_{};
   double prof_total_ = 0.0;
+  // ZFG_PROF_COUNT=1 (the device needs pipelineStatisticsQuery): the cleanup's invocations, i.e. how much of the picture it runs over.
+  VkQueryPool prof_count_pool_ = VK_NULL_HANDLE;
+  PFN_vkCmdBeginQuery prof_begin_query_ = nullptr;
+  PFN_vkCmdEndQuery prof_end_query_ = nullptr;
+  double prof_cleaned_ = 0.0;
   uint32_t prof_records_ = 0;
   void ProfCollect(uint32_t s) {
     if (prof_n_[s] < 2) return;
@@ -1442,6 +1765,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       ++prof_cnt_[st];
     }
     prof_total_ += double(ts[prof_n_[s] - 1] - ts[0]) * prof_period_ * 1e-6;
+    uint64_t cleaned = 0;
+    if (prof_begin_query_ && prof_get_(vulkan_.device, prof_count_pool_, s, 1, sizeof(cleaned), &cleaned, sizeof(cleaned),
+                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+      prof_cleaned_ += double(cleaned) / (double(PictureW()) * PictureH());
     ++prof_records_;
     prof_n_[s] = 0;
   }
@@ -1458,10 +1785,20 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
       qi.queryCount = kProfMax * kProfSlots;
       if (!prof_create_ || !prof_reset_ || !prof_get_ || prof_create_(vulkan_.device, &qi, vulkan_.allocator, &prof_pool_) != VK_SUCCESS) return;
+      if (std::getenv("ZFG_PROF_COUNT")) {
+        qi.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+        qi.queryCount = kProfSlots;
+        qi.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+        if (prof_create_(vulkan_.device, &qi, vulkan_.allocator, &prof_count_pool_) == VK_SUCCESS) {
+          prof_begin_query_ = reinterpret_cast<PFN_vkCmdBeginQuery>(dispatch_.get_device_proc_addr(vulkan_.device, "vkCmdBeginQuery"));
+          prof_end_query_ = reinterpret_cast<PFN_vkCmdEndQuery>(dispatch_.get_device_proc_addr(vulkan_.device, "vkCmdEndQuery"));
+        }
+      }
     }
     const uint32_t s = slot_ % kProfSlots;
     ProfCollect(s);
     prof_reset_(cmd, prof_pool_, s * kProfMax, kProfMax);
+    if (prof_begin_query_) prof_reset_(cmd, prof_count_pool_, s, 1);
     prof_n_[s] = 0;
     ProfMark(cmd, 255);
   }
@@ -1475,7 +1812,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   void ProfEnd() {
     if (prof_pool_ == VK_NULL_HANDLE) return;
     static const char* const kNames[] = {"crop", "down", "downB", "up", "patch", "patch1", "dense", "dense1", "final", "clean",
-                                         "clist", "cut", "cam", "halo", "alt"};
+                                         "clist", "cut", "cam", "halo", "alt", "fill", "vote", "fine", "fine1", "ends", "final_all"};
     static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(Stage::kCount));
     if (auto props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             vulkan_.get_instance_proc_addr(vulkan_.instance, "vkGetPhysicalDeviceProperties2"))) {
@@ -1495,7 +1832,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
           std::fprintf(stderr, "df_profile %-7s %.3f ms per record (%.1f dispatches)\n", kNames[k], prof_sum_[k] / prof_records_,
                        double(prof_cnt_[k]) / prof_records_);
     }
+    if (prof_begin_query_ && prof_records_ > 0) std::fprintf(stderr, "df_profile cleaned %.1f %% of the picture\n", 100.0 * prof_cleaned_ / prof_records_);
     if (prof_destroy_) prof_destroy_(vulkan_.device, prof_pool_, vulkan_.allocator);
+    if (prof_destroy_ && prof_count_pool_) prof_destroy_(vulkan_.device, prof_count_pool_, vulkan_.allocator);
+    prof_begin_query_ = nullptr;
     prof_pool_ = VK_NULL_HANDLE;
   }
 #endif

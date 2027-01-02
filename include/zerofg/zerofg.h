@@ -172,6 +172,22 @@ class Interpolator {
                      float phase,
                      const Image& output);
 
+  // The pictures of one pair at once (x3, x4), phases rising: the same pictures as one call above for each, in one command buffer, and for less
+  // (two or three outputs that the engine writes itself are made in one pass; anything else is recorded one after the
+  // other). All of them complete together. Everything said above holds for every output, and the call counts as `count` records:
+  // frame_context_count at least count + 1, and frame_context_index not reused before this submission has completed.
+  Status Interpolate(VkCommandBuffer command_buffer,
+                     uint32_t frame_context_index,
+                     const Image& previous,
+                     const Image& current,
+                     const float* phases,
+                     const Image* outputs,
+                     uint32_t count);
+
+  // How many pictures of a pair that call makes in one pass at the last Resize's size and formats: with 1 it only saves the host's calls, and
+  // the first picture is better asked for alone.
+  uint32_t PicturesTogether() const;
+
   // The HUD of one Real, as a host that sees the draws can give it (ARMSX2's
   // ZeroGS, from the PS2's GS): every HUD draw drawn a second time,
   // with the game's own blend, into a plane cleared to black (p) and one
@@ -220,6 +236,7 @@ class Interpolator {
   VkFormat input_format_ = VK_FORMAT_UNDEFINED, output_format_ = VK_FORMAT_UNDEFINED;
   // The pair of the last successful plain record (MFG: a call with the same pair records only the new phase).
   static bool SameGeometry(const Image& a, const Image& b);
+  bool Repeats(const Image& previous, const Image& current, float phase) const;
   void NotePair(bool valid, bool hud, const Image& previous, const Image& current, float phase);
   bool pair_valid_ = false;
   bool pair_hud_ = false;  // the last record went through the HUD layer (only the layer repeats it)

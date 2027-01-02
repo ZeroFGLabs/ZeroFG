@@ -1,6 +1,6 @@
 # ZeroFG
 
-> Frame generation for mobile GPUs, built on Vulkan. **Version 1.3.**
+> Frame generation for mobile GPUs, built on Vulkan. **Version 1.4.**
 > **On Android and iOS.**
 
 ZeroFG multiplies a game's frame rate by the factor you choose (x2, x3 or x4)
@@ -16,112 +16,173 @@ This repository has:
 - **the integration notes** ([INTEGRATION.md](INTEGRATION.md)): how to bring
   ZeroFG into your own host.
 
-## What's new in 1.3
+## What's new in 1.4
 
-Three new mechanisms in the engine, each with one job:
-**HUD S.H.I.E.L.D.** decides what stays on the screen, **Motion R.A.N.G.E.**
-improves what moves, and **Clean S.C.O.U.T.** decides where the cleanup runs.
+1.4 is a better picture for less work. All of it is the engine now: there is
+nothing to turn on.
 
-### HUD S.H.I.E.L.D.
-*Synthetic-trained Hold Inference with Explicit Learned Decisions*
+### Motion M.E.D.I.C.
 
-Keeps the interface in place while the camera turns. Before the motion search,
-the engine finds the elements that must stay fixed on the screen, so the search
-never drags them along with the world. In DroidDeck, the button that used to
-bend and travel during a pan now comes out whole.
+*Motion Exchange for Disoccluded and Incomplete Content.* A moving arm used to
+lose pieces, and a thin thing could break against a fast background. What hides
+or appears between two frames is in only one of them, so the search finds no
+match for it and takes the motion of whatever is near. 1.4 goes back over those
+places, once per pair:
 
-It began as a neural network. To learn what a good HUD hold looks like, we
-built **BacterIA**, a recurrent micro-CNN (6,901 parameters, working at a
-quarter of the resolution), and trained it against real middle frames: for
-every pixel it learned how far to trust the motion and how far the still
-average of the two real frames. On PS2 games held out of its training it beat
-our earlier HUD hold by up to 2.2 dB on the HUD. Then we used it as the
-yardstick: what it had learned was distilled into a fixed rule over a few cheap
-signals per cell, and the rule moved in front of the motion search instead of
-after it. That rule is S.H.I.E.L.D. It cuts the network's cost by 100 %: about
-394 million multiply-adds per 1280 x 720 frame, gone, while the rule itself
-costs within measurement noise on the Adreno 840. And in our later lab rounds
-it went past the network it learned from. No neural network runs in the game.
+- **Both directions check each other.** Where only one frame's motion holds,
+  the other takes it from there; where neither does, the trusted motions
+  around compete for the place.
+- **Fine L.E.N.S.** (*Local Evaluation at Narrower Scale*). Where the search's
+  patch is larger than the thing it follows, a patch a quarter of its area
+  tries again.
+- **Edge S.E.A.M.** (*Selects Either Adjacent Motion*). Beside the border of
+  two motions, each pixel is tried with the slowest and the fastest one around
+  it, and not with their mean, which nothing there has.
 
-BacterIA itself is free to use, under the MIT license: see
-[Open research, under MIT](#open-research-under-mit).
+### HUD S.H.I.E.L.D. 2.0
 
-### Motion R.A.N.G.E.
-*Radius-Augmented Neighbor-Guided Estimation*
+*Static HUD Identified Even at Letter Detail.* Every spot looks for the
+interface itself, at the size of a letter and not of a cell. Letters over a
+moving world went from 25.7 to 30.8 dB against the real frames (LSFG 4: 30.1).
+It is decided once per pair, for all its pictures.
 
-Cuts the halo of scenery that seems to follow a character during a camera turn.
-The estimator takes the motions found around a region as starting points and
-tests whether they explain that region too. In Resident Evil 4 at x4, the
-ground next to Leon's head now follows the rest of the street instead of
-sticking to his outline. It replaces 1.2.1's Advanced VTF Filter, which treated
-the same halo after the fact.
+### Scene C.U.T.
 
-### Clean S.C.O.U.T.
-*Skip Cleanup On Unqualified Tiles*
+*Contours Under Test.* What goes on from one frame to the next keeps its edges,
+whatever the light does. 1.3 compared the two pictures whole, so a flash could
+pass for a cut and a cutscene's black bars could hide one. On our bench of 296
+cuts and 1,352 pairs without one, the new rule misses 15 and calls 1 that is
+not there; the old one, already amended, missed 79 and called 5.
 
-Finds where the cleanup can change the picture and skips the rest. From a count
-of the doubt signals in each block, it drops the blocks where no pixel could
-reach the filter's threshold: 5 % to 34 % fewer blocks than before on our
-clips, with the output identical bit for bit. On the Adreno 840 with Turnip
-(Steven's v27.0.0-R3), 2-4 % less GPU time per generated frame, in every
-paired run, with the same slowest frames.
+On Qualcomm's own driver, 1.1 to 1.3 added up the cut's numbers wrong and let
+cuts through. daniel-h-0 found the same fault and fixed it in the 1.3 line.
 
-### Also in the core
+### Engine D.I.E.T.
 
-- **Blend by phase (F0).** After motion compensation, each real frame weighs
-  by how close the generated frame sits to it: at ¼, A weighs more; in the
-  middle, both equally; at ¾, B more. A slightly softer picture, with less dirt
-  and a higher score everywhere we measured.
-- **One cut decision per pair.** "Was there a scene cut between A and B?" has
-  the same answer for every generated frame of that pair, so it is computed once
-  and reused, with identical output.
+*Dispatches, Instructions & Energy Trimmed.* 1.4 draws a better picture and
+costs less than 1.3, most of all where it counts: on a phone with an older GPU,
+and at x4. GPU time for all the pictures of a pair on an Adreno 650 (Galaxy
+S20 FE, a Snapdragon 865 of 2020, Turnip, at its full clock):
 
-## How 1.3 compares
+| Game size | ZeroFG 1.3 | ZeroFG 1.4 | |
+| --- | --- | --- | --- |
+| 640 x 480, x2 | 4.70 ms | **3.55 ms** | -24 % |
+| 640 x 480, x4 | 7.95 ms | **4.76 ms** | -40 % |
+| 1280 x 640, x2 | 5.74 ms | **4.75 ms** | -17 % |
+| 1280 x 640, x4 | 12.81 ms | **7.31 ms** | -43 % |
 
-The same pairs and the same ruler as the 1.2 tables: we give the generators
-every other frame and score them against the real one they skipped. PSNR in dB,
-pooled over the pairs, higher is better, best of each row in bold. LSFG 3.1 runs
-its own shaders from the user's Lossless.dll in the same harness.
+The battery sees it too. From 30 to 120 frames a second on that phone, unplugged,
+the whole device draws 1.37 W instead of 1.65 at 640 x 480, and 1.62 W instead of
+2.10 at 1280 x 640.
+
+On an Adreno 840 (Snapdragon 8 Elite Gen 5, at its full clock), with Turnip and
+with Qualcomm's own driver:
+
+| Clip | Turnip: 1.3 | 1.4 | | Qualcomm: 1.3 | 1.4 | |
+| --- | --- | --- | --- | --- | --- | --- |
+| Spider-Man 2, 720p, x2 | 1.75 ms | **1.08 ms** | -38 % | 2.05 ms | **1.05 ms** | -49 % |
+| Spider-Man 2, 720p, x4 | 4.13 ms | **1.90 ms** | -54 % | 4.95 ms | **1.87 ms** | -62 % |
+| Arkham Knight, 1080p, x2 | 1.71 ms | **0.90 ms** | -48 % | 1.78 ms | **0.89 ms** | -50 % |
+| Arkham Knight, 1080p, x4 | 4.13 ms | **1.56 ms** | -62 % | 4.31 ms | **1.63 ms** | -62 % |
+
+The two clips are different games with different motion: compare 1.3 with 1.4,
+not one clip with the other.
+
+The passes were written again for fewer reads and fewer instructions, and three
+ideas do the rest:
+
+- **Multi C.O.M.B.O.** (*Compute Once, Make Batched Outputs*). `Interpolate`
+  takes all the pictures of a pair at once and makes them in the same
+  dispatches: the motion is read once, and each picture after the first costs
+  less. On the Adreno 840 it takes 9 to 19 % off a pair at x4.
+- **Still C.H.I.L.L.** (*Cheap Handling In Low-motion Locations*). Where nothing
+  moves, a shorter road gives the same picture: on the Adreno 840, 16 % less GPU
+  time for a still scene at x4, 5 % at x2.
+- **Clean S.C.O.U.T. 2.0.** The list of blocks for the cleanup says which of them
+  have a doubt, and the rest of each block is left alone.
+
+### Motion R.A.N.G.E. 2.0
+
+The search's patches grow and turn with the flow around them, so a camera that
+turns or comes closer is followed better.
+
+### Pacer S.N.A.P.
+
+*Stall? Normal Again, Promptly.* After a pause or a long stall the presenter is
+back on its rhythm in a quarter of a second, and it gives back a delay that used
+to stay after the display changed its refresh.
+
+## How 1.4 compares
+
+The same pairs and the same ruler as the earlier releases: we give the
+generators every other frame and score them against the real one they skipped.
+PSNR in dB, pooled over the pairs, higher is better, best of each row in bold.
+LSFG runs its own shaders from the user's Lossless.dll in the same harness;
+LSFG 4 is the best of its three settings (automatic, 100 % flow and
+performance) on each clip.
 
 ### 30 -> 60, the real case
 
 A 30 fps game shown at 60, from 60 fps gameplay videos.
 
-| Clip (30 -> 60) | ZeroFG 1.3 | ZeroFG 1.2 | LSFG 3.1 | 1.3 vs LSFG |
+| Clip (30 -> 60) | ZeroFG 1.4 | ZeroFG 1.3 | LSFG 3.1 | LSFG 4 |
 | --- | --- | --- | --- | --- |
-| Spider-Man 2 (web 4K60, 720p) | **21.30** | 21.14 | 20.97 | +0.33 |
-| Uncharted 4 (web 4K60, 720p) | **20.87** | 20.66 | 20.39 | +0.47 |
-| Forza Horizon 5 (web 4K60, 720p) | **22.03** | 21.94 | 21.65 | +0.38 |
-| Arkham Knight (web 4K60, 1080p) | **28.30** | 28.18 | 27.94 | +0.36 |
-| Arkham Knight (web 4K60, 720p) | **28.83** | 28.74 | 28.49 | +0.34 |
-| Arkham Knight, One Man Army (web 1080p60, 720p) | **32.05** | 31.76 | 31.61 | +0.45 |
-
-ZeroFG 1.3 is ahead of 1.2 and of LSFG 3.1 on all six clips. Pair by pair, LSFG
-3.1 falls more than 0.5 dB behind 1.3 on 241 of 556 pairs; 1.3 falls that far
-behind LSFG on 22.
+| Spider-Man 2 (web 4K60, 720p) | **22.43** | 21.30 | 20.97 | 21.98 |
+| Uncharted 4 (web 4K60, 720p) | **21.67** | 20.87 | 20.39 | 21.15 |
+| Forza Horizon 5 (web 4K60, 720p) | **22.04** | 22.03 | 21.65 | 21.88 |
+| Arkham Knight (web 4K60, 1080p) | **28.32** | 28.30 | 27.94 | 28.16 |
+| Arkham Knight (web 4K60, 720p) | **28.84** | 28.83 | 28.49 | 28.71 |
+| Arkham Knight, One Man Army (web 1080p60, 720p) | **32.62** | 32.05 | 31.61 | 32.00 |
 
 ### 15 -> 30, the stress test
 
 The same on 30 fps sources: twice the motion.
 
-| Clip (15 -> 30) | ZeroFG 1.3 | ZeroFG 1.2 | LSFG 3.1 | 1.3 vs LSFG |
+| Clip (15 -> 30) | ZeroFG 1.4 | ZeroFG 1.3 | LSFG 3.1 | LSFG 4 |
 | --- | --- | --- | --- | --- |
-| Arkham City, fast pan | **25.66** | 25.18 | 24.69 | +0.97 |
-| Arkham City | **24.96** | 24.83 | 24.87 | +0.09 |
-| God of War II | **25.07** | 24.97 | 24.98 | +0.10 |
-| Katamari Damacy 1 | **27.55** | 27.29 | 27.17 | +0.37 |
-| Katamari Damacy 2 | **27.83** | 27.57 | 27.55 | +0.28 |
-| Rayman (a wipe transition) | 19.83 | **20.05** | 19.36 | +0.47 |
-| A reel of scene cuts | **22.54** | 22.17 | 22.12 | +0.42 |
+| Arkham City, fast pan | **27.10** | 25.66 | 24.69 | 26.23 |
+| Arkham City | **26.40** | 24.96 | 24.87 | 26.06 |
+| God of War II | **25.16** | 25.07 | 24.98 | 25.11 |
+| Katamari Damacy 1 | **28.26** | 27.55 | 27.17 | 27.25 |
+| Katamari Damacy 2 | **28.50** | 27.83 | 27.55 | 27.58 |
+| Rayman (a wipe transition) | **20.44** | 19.83 | 19.36 | 19.75 |
+| A reel of scene cuts | **24.12** | 22.54 | 22.12 | 23.43 |
 
-ZeroFG 1.3 is ahead of LSFG 3.1 on all seven clips (1.2 was level with it on
-two) and of 1.2 on six; the Rayman wipe gives back 0.22 dB. Pair by pair, LSFG
-3.1 falls more than 0.5 dB behind 1.3 on 470 of 1,505 pairs; 1.3 on 87.
+ZeroFG 1.4 is ahead on all thirteen clips. Pair by pair, over the 2,061 of
+them, 1.3 falls more than 0.5 dB behind 1.4 on 974 and 1.4 behind 1.3 on 10.
+Against LSFG 4 at 100 % flow it is 1,087 to 28.
 
-Against 1.2 on all thirteen clips, 1.3 also gains in structure (SSIM), leaves
-fewer stray pixels, and loses no pair by more than 1 dB outside the Rayman wipe.
-Both 1.3 columns come from the engine itself; the 1.2 column too, and it
-reproduces the 1.2 release tables within 0.1 dB.
+PSNR is not the whole picture. On 8 of the 13 clips 1.4's hardest tenth of the
+pairs is ahead of everyone's, and on 11 its structure (SSIM) is; on
+Forza, Arkham Knight, God of War II and the slower Arkham City clip, LSFG
+leaves fewer stray pixels.
+
+### Drawn scenes, with the exact middle
+
+Fifteen scenes from our raycaster, 16 pairs each, where the true middle frame
+is rendered and not guessed. Each isolates one difficulty.
+
+| Scene | ZeroFG 1.4 | ZeroFG 1.3 | LSFG 3.1 | LSFG 4 |
+| --- | --- | --- | --- | --- |
+| ground | **46.08** | 45.38 | 39.89 | 42.66 |
+| thin wires | **31.50** | 29.98 | 28.82 | 28.94 |
+| occluders | 25.87 | 26.12 | **27.71** | 27.18 |
+| silhouette | **35.13** | 32.95 | 32.06 | 32.31 |
+| HUD | **29.19** | 26.74 | 26.15 | 27.65 |
+| translucent HUD | 17.96 | 11.77 | 10.09 | **18.84** |
+| photo | **35.66** | 34.78 | 33.02 | 32.22 |
+| repeated pattern | **34.08** | 31.33 | 18.19 | 28.46 |
+| dirt | **25.02** | 23.68 | 24.40 | 23.38 |
+| canonical | **19.64** | 19.45 | 18.86 | 19.36 |
+| canonical, extreme | **23.67** | 22.12 | 21.26 | 22.95 |
+| rotor | 24.24 | 23.74 | 22.20 | **24.33** |
+| blink | **28.39** | 22.55 | 22.94 | 26.52 |
+| rolling ball | **37.54** | 34.85 | 33.08 | 32.62 |
+| sparks | **34.61** | 32.71 | 31.53 | 30.57 |
+
+1.4 is first on twelve. It is behind where many things pass in front of each
+other (`occluders`), under a translucent HUD and, by 0.09 dB, on a spinning
+rotor.
 
 ## ZeroFG on iOS 🍎
 
@@ -140,22 +201,27 @@ ZeroFG finds how every pixel moved between two real frames, then draws the
 frames in between along that motion.
 
 1. **Pyramid.** Both frames are reduced to a stack of smaller versions.
-2. **HUD S.H.I.E.L.D.** The still interface is found first and kept out of the
-   motion search.
-3. **Camera.** On the smallest level, every shift of the whole picture is tried;
+2. **Camera.** On the smallest level, every shift of the whole picture is tried;
    the best is the first guess, so a fast pan does not outrun the search.
-4. **Motion, coarse to fine, with R.A.N.G.E.** Each level refines the guess of
+3. **Motion, coarse to fine, with R.A.N.G.E.** Each level refines the guess of
    the level above, also trying "standing still", the previous frame's answer
    and the motions of the neighbourhood.
-5. **Scene cut.** A real cut shows the later frame whole; a wipe or a fade,
-   where what is lit in both frames still matches, is interpolated. Decided
-   once per pair.
+4. **M.E.D.I.C. and S.H.I.E.L.D.** Where the two directions disagree, the motion
+   is solved again, and the still interface is found and held. Once per pair.
+5. **Scene C.U.T.** A cut keeps almost none of the edges the motion carries over:
+   then the later frame is shown whole. Decided once per pair.
 6. **Picture and cleanup.** Both frames are blended along the motion, weighted
-   by the phase; Clean S.C.O.U.T. sends only the blocks where they disagree to
-   the cleanup.
+   by the phase and by how well the two agree; only the blocks left in doubt go
+   to the cleanup.
 
 ## Earlier releases
 
+- **1.3** (2026-12): three mechanisms. **HUD S.H.I.E.L.D.** holds the interface
+  by a fixed rule distilled from **BacterIA**, a micro-CNN of 6,901 parameters
+  that runs in no game (see [Open research](#open-research-under-mit)).
+  **Motion R.A.N.G.E.** tries the motions around a region as starts for it and
+  cuts the halo that followed a character. **Clean S.C.O.U.T.** sends only the
+  blocks that can change to the cleanup. And the blend follows the phase.
 - **1.2.2** (2026-11): less latency from the presenter alone: a game at half
   the refresh no longer stays one vsync late (a game locked at 30 fps: 91 ->
   78.5 ms), a game near the refresh stops dropping real frames (74 -> 57 ms),
@@ -234,9 +300,8 @@ option: more latency than the presenter (~64 against 55-60 ms on the Adreno
 - Frame generation accepts 64–16,384 pixels per axis, subject to the
   [device limits](INTEGRATION.md#3-size-it) checked by `Resize`.
 
-Optional features the device has enabled make it faster (half-precision
-colour, 64-wide subgroups, cubic filtering). Every backend gives the same
-logical result.
+Subgroup operations in compute (shuffle, vote and ballot), where the device
+has them, make it faster. Every backend draws the same picture.
 
 ## Building the engine
 
@@ -277,7 +342,7 @@ Or let CMake fetch it:
 include(FetchContent)
 FetchContent_Declare(zerofg
   GIT_REPOSITORY https://github.com/ZeroFGLabs/ZeroFG.git
-  GIT_TAG v1.3.0)
+  GIT_TAG v1.4.0)
 FetchContent_MakeAvailable(zerofg)
 target_link_libraries(my_host PRIVATE zerofg::zerofg)
 ```
@@ -286,10 +351,9 @@ Built and checked on Windows (clang, llvm-mingw) and Android (NDK r29,
 arm64-v8a). The presenter builds in any Android host through
 [`host/portable`](host/portable/), whose README lists what a host has to do.
 
-ZeroFG 1.2 and 1.3 have been runtime-validated in games on the Adreno 840 (Xendroid+,
-x2 to x4); its engine is also timed on the Adreno 650 and checked against
-ground truth on a Radeon Vega in the laboratory.
-
+ZeroFG 1.2 to 1.4 have been runtime-validated in games on the Adreno 840
+(Xendroid+, x2 to x4). The engine is also timed on the Adreno 650 and checked
+against ground truth on a Radeon Vega in the laboratory.
 
 ## Support ZeroFG
 
@@ -308,6 +372,14 @@ ZeroFG is developed through human–AI collaboration.
 - **hy300leosquizz** ([`hy300leosquizz-ctrl`](https://github.com/hy300leosquizz-ctrl)) — creator and maintainer. Lawyer by trade, Formula 1 podcast presenter by passion, and software architect by sheer determination and curiosity, developing latent talents after asking himself whether he could modify a few features in emulators and falling down the rabbit hole for months: he drew the architecture, set the direction, had an instinct trust rate of 98%, became an expert in Vulkan and in frame generation features and capabilities, made every final call, and ran every test on his own phones, usually a hot one.
 - **Zeromeia** — the project name for an AI development collaborator powered by ChatGPT by OpenAI: architecture, runtime and log analysis, experiment design, code review, documentation and release preparation.
 - **Zé Raio** — the project name for an AI development collaborator powered by Claude by Anthropic: implementation, the measurement laboratory, log analysis, documentation and release preparation.
+
+### Members of ZeroFGLabs
+
+Two people who took ZeroFG as their own, and keep making it faster, lighter and
+sturdier:
+
+- **daniel-h-0** ([`daniel-h-0`](https://github.com/daniel-h-0)) — engine and shaders.
+- **Enzo** ([`EnzoDLofi`](https://github.com/EnzoDLofi)) — engine and presenter.
 
 ### Contributors
 

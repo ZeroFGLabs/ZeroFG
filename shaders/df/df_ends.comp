@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// df: where two motions meet, once a pair for all its pictures (after df_vote.comp, before df_final_r.comp). A cell is the square between the middles of
+// 2 x 2 flow texels, the four that a bilinear read inside it mixes; what is written for it is the slowest and the fastest of the eight motions there, four
+// of each Real's, from A to B in pixels of the picture, where they are well apart: beside such a border what a pixel reads is a mean of two motions,
+// which nothing has. Elsewhere zero. Two half floats a motion, so one read gives both.
+// pc.a = (w, h, the flow texel in pixels), pc.b.x = where the cells start in flow[].
+#include "df_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void see(vec2 v, float s, inout vec2 slow, inout float lo, inout vec2 fast, inout float hi) {   // s: the square of v's length
+  if (s < lo) {
+    lo = s;
+    slow = v;
+  }
+  if (s > hi) {
+    hi = s;
+    fast = v;
+  }
+}
+
+void main() {
+  const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (q.x >= pc.a.x || q.y >= pc.a.y) return;
+  const vec2 uv = (vec2(q) + 1.0) / vec2(pc.a.xy);
+  uvec2 ends = uvec2(0u);
+  const vec4 marks = min(textureGather(flowT0, uv, 3), textureGather(flowT1, uv, 3));
+  if (min(min(marks.x, marks.y), min(marks.z, marks.w)) <= 0.998) {   // else each moves as its neighbours do (df_final_r.comp plain_serves)
+    const float sc = float(pc.a.z);
+    const vec4 x0 = sc * textureGather(flowT0, uv, 0), y0 = sc * textureGather(flowT0, uv, 1), x1 = -sc * textureGather(flowT1, uv, 0), y1 = -sc * textureGather(flowT1, uv, 1);
+    const vec4 s0 = x0 * x0 + y0 * y0, s1 = x1 * x1 + y1 * y1;
+    vec2 slow = vec2(0.0), fast = vec2(0.0);
+    float lo = 1e30, hi = -1.0;
+    see(vec2(x0.x, y0.x), s0.x, slow, lo, fast, hi);
+    see(vec2(x0.y, y0.y), s0.y, slow, lo, fast, hi);
+    see(vec2(x0.z, y0.z), s0.z, slow, lo, fast, hi);
+    see(vec2(x0.w, y0.w), s0.w, slow, lo, fast, hi);
+    see(vec2(x1.x, y1.x), s1.x, slow, lo, fast, hi);
+    see(vec2(x1.y, y1.y), s1.y, slow, lo, fast, hi);
+    see(vec2(x1.z, y1.z), s1.z, slow, lo, fast, hi);
+    see(vec2(x1.w, y1.w), s1.w, slow, lo, fast, hi);
+    if (distance(fast, slow) > max(3.0, 0.25 * length(fast))) ends = uvec2(packHalf2x16(slow), packHalf2x16(fast));
+  }
+  flow[pc.b.x + q.y * pc.a.x + q.x] = uintBitsToFloat(ends);
+}

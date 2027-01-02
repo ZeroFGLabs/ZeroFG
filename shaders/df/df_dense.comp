@@ -3,7 +3,8 @@
 // df: densification, one invocation per pixel: the average of the patches covering it, each weighted by 1 / max(1, |I1(x + u) - I0(x)|).
 // Patch i starts at min(i S, w - P): the last one hugs the border, so near the border the window reaches it.
 // pc.a = (w, h, the weight exponent k (0 or 1: DIS), luma offset I1), pc.b = (patches x, patches y, flow offset, P), pc.c = (S, 1 to also store the flow texture, 1 for
-// both directions in one dispatch (as df_patch_sg: z is the direction), direction: 1 when I0 is B); lumas from the textures.
+// both directions in one dispatch (as df_patch_sg: z is the direction), direction: 1 when I0 is B); lumas from the textures. pc.p = (the HUD rule's cells,
+// the level's scale, 1: the patch search left how well each patch matches behind the patches (the motion repair's form)).
 #define DF_LEVEL_SIZE(T) ivec2(pc.a.x, pc.a.y)
 #include "df_common.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;

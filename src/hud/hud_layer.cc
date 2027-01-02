@@ -239,7 +239,8 @@ class HudLayer::Impl {
                        {int32_t(wa.x), int32_t(wa.y)},     {int32_t(pb.x), int32_t(pb.y)},     {int32_t(wb.x), int32_t(wb.y)},
                        reuse_a ? 1 : 0};
 
-    // What the earlier submissions wrote (and read) is settled before this record rewrites its images and the tile list.
+    // What the earlier submissions wrote (and read) is settled before this record rewrites its images and the tile list. Their layout
+    // changes below wait for it too: their source stage is one it ends at (compute).
     MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                   kCompute | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -248,7 +249,7 @@ class HudLayer::Impl {
     MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute,
                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     for (VkImage image : {keep_.image(), world_[ib].image()}) {
-      ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, kCompute,
+      ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kCompute, 0, kCompute,
                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
     if (reuse_a) {  // its content stays: from where the pair before left it
@@ -256,7 +257,7 @@ class HudLayer::Impl {
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, kCompute,
                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     } else {
-      ImageBarrier(cmd, world_[ia].image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+      ImageBarrier(cmd, world_[ia].image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kCompute, 0,
                    kCompute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
     Dispatch(cmd, kOccupancy, push, Groups(Groups(width_, kTile), 4), Groups(Groups(height_, kTile), 4));
@@ -297,7 +298,7 @@ class HudLayer::Impl {
     world_b.view = world_[ib].view();
     Image target = output;
     if (!in_place) {
-      ImageBarrier(cmd, picture_.image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+      ImageBarrier(cmd, picture_.image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kCompute, 0,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
       target = world_a;
       target.layout = VK_IMAGE_LAYOUT_GENERAL;

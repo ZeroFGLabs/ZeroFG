@@ -4,6 +4,8 @@
 // ./check frames.rgba
 // ./check grid.rgba --grid && cmp frames.rgba grid.rgba  # force 2D cleanup
 // ./check hud.bin --hud && ./check hud2.bin --hud --grid && cmp hud.bin hud2.bin
+// ./check direct.bin --direct  # a 10-bit output the engine writes itself, not through the blit
+// ./check all.bin --together && cmp direct.bin all.bin  # a pair's three pictures in one pass are those made one by one
 // ./check --alloc
 // ./check source.bin --source  # exercise the internal DenseFlowSource picture path
 // ./check split.bin --split    # compare direct and blitted pictures above the motion resolution
@@ -91,17 +93,20 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InstanceFn(VkInstance i, const char* na
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool source = false, compat = false, hud = false;
+  bool source = false, compat = false, hud = false, direct = false, together = false;
   for (int i = 2; i < argc; ++i) {
     if (!source && !std::strcmp(argv[i], "--source")) source = true;
     else if (!split && !std::strcmp(argv[i], "--split")) split = true;
     else if (!hud && !std::strcmp(argv[i], "--hud")) hud = true;
     else if (!grid && !std::strcmp(argv[i], "--grid")) grid = true;
     else if (!compat && !std::strcmp(argv[i], "--compat")) compat = true;
+    else if (!direct && !std::strcmp(argv[i], "--direct")) direct = true;
+    else if (!together && !std::strcmp(argv[i], "--together")) together = true;
     else return 2;
   }
-  if (argc < 2 || (split && source) || (hud && (source || split)) || ((split || hud) && !std::strcmp(argv[1], "--alloc"))) {
-    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source|--split|--hud] [--grid]\n");
+  if (argc < 2 || (split && source) || (hud && (source || split)) || ((split || hud) && !std::strcmp(argv[1], "--alloc")) ||
+      (direct && (source || split || hud || together)) || (together && (source || split || hud || !std::strcmp(argv[1], "--alloc")))) {
+    std::fprintf(stderr, "usage: check output|--alloc [--compat] [--source|--split|--hud] [--direct|--together] [--grid]\n");
     return 2;
   }
   source = source || split;
@@ -163,7 +168,9 @@ int main(int argc, char** argv) {
   auto fg = source ? nullptr : zerofg::Interpolator::Create(info);
   auto dense = source ? zerofg::CreateDenseFlowSource(info, 1, nullptr, true, true) : nullptr;
   REQUIRE(fg || dense);
-  const auto format = hud ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+  // The pictures of a pair are made together only where the engine writes the output itself.
+  const bool ten_bits = hud || direct || together;
+  const auto format = ten_bits ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
   if (!dense) {
     // A normalized picture cannot be blitted to integer or depth outputs,
     // even when their format features include BLIT_DST.
@@ -268,8 +275,8 @@ int main(int argc, char** argv) {
   auto data = static_cast<uint32_t*>(mapped);
   // Images 0..2 are the full pair and output. In split mode add 3..5 for
   // the half-sized pair and output, then 6 for a full-size blit destination.
-  // In HUD mode 3 and 4 are the black and white planes.
-  const int count = split ? 7 : (hud ? 5 : 3);
+  // In HUD mode 3 and 4 are the black and white planes; with --together, the second and the third output.
+  const int count = split ? 7 : (hud || together ? 5 : 3);
   zerofg::Image images[7]{};
   VkDeviceMemory mem[7];
   VkBufferImageCopy copy{};
@@ -277,7 +284,7 @@ int main(int argc, char** argv) {
   copy.imageExtent = {w, h, 1};
   for (int k = 0; k < count; ++k) {
     auto& im = images[k];
-    const bool half = split && k >= 3 && k < 6, output = k == 2 || k >= 5;
+    const bool half = split && k >= 3 && k < 6, output = k == 2 || k >= 5 || (together && k > 2);
     im.format = source && output ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : format;
     im.width = half ? w / 2 : w;
     im.height = half ? h / 2 : h;
@@ -332,7 +339,7 @@ int main(int argc, char** argv) {
       for (uint32_t x = 0; x < w; x++) {
         const uint32_t a = x - 6 * k;  // wrap the leftmost strip
         const uint32_t q = ((a / 13) ^ (y / 16)) * 1341129;
-        data[(k * h + y) * w + x] = hud
+        data[(k * h + y) * w + x] = ten_bits
             ? 0xc0000000u | (384 + (q & 255)) | ((384 + ((q >> 8) & 255)) << 10) | ((384 + ((q >> 16) & 255)) << 20)
             : 0xff000000u | (q & 0xffffff);
       }
@@ -375,7 +382,7 @@ int main(int argc, char** argv) {
       images[1].sequence = 5;
     }
     const float phase = k == 3 ? 0.5f : 0.25f * (1 + k);
-    const auto& output = images[split && k == 3 ? 6 : 2];
+    const auto& output = images[split && k == 3 ? 6 : (together && k < 3 ? 2 + k : 2)];
     if (split) {
       if (k == 3) {
         // Repeat the direct midpoint via the blit route. Clear the destination
@@ -392,6 +399,12 @@ int main(int argc, char** argv) {
       REQUIRE(dense->RecordPicture(cmd, images[0], images[1], images[2]) == zerofg::Status::kSuccess);
     } else if (hud) {
       REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], phase, images[2], overlay, overlay) == zerofg::Status::kSuccess);
+    } else if (together && k < 3) {
+      const float phases[3] = {0.25f, 0.5f, 0.75f};
+      if (k == 0) {
+        REQUIRE(compat || fg->PicturesTogether() >= 3);  // Compat records them one after the other
+        REQUIRE(fg->Interpolate(cmd, 0, images[0], images[1], phases, images + 2, 3) == zerofg::Status::kSuccess);
+      }
     } else {
       REQUIRE(fg->Interpolate(cmd, k, images[0], images[1], phase, images[2]) == zerofg::Status::kSuccess);
     }

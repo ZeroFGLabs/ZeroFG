@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(zerofg VERSION 1.3.0 LANGUAGES CXX)
+project(zerofg VERSION 1.4.0 LANGUAGES CXX)
 
 # ZeroFG: a Vulkan frame generation engine. This builds the static library
 # `zerofg` (and the alias `zerofg::zerofg`).
@@ -202,17 +202,40 @@ function(zerofg_compile_outputs suffix)
     zerofg_df_final${suffix}_spv ${_format} ${_zerofg_flow_out})
   zerofg_compile_shader_in(df df_common.glsl df_final_phase${suffix} df_final.comp
     zerofg_df_final_phase${suffix}_spv ${_format} -DZFG_PHASE=1 ${_zerofg_flow_out})
+  zerofg_compile_shader_in(df df_common.glsl df_final_r${suffix} df_final_r.comp
+    zerofg_df_final_r${suffix}_spv ${_format})
+  zerofg_compile_shader_in(df df_common.glsl df_final_phase_r${suffix} df_final_r.comp
+    zerofg_df_final_phase_r${suffix}_spv ${_format} -DZFG_PHASE=1)
+  zerofg_compile_shader_in(df df_common.glsl df_final_r_nw${suffix} df_final_r.comp
+    zerofg_df_final_r_nw${suffix}_spv ${_format} -DZFG_PHASE=1 -DZFG_NO_WAVES=1)
+  zerofg_compile_shader_in(df df_common.glsl df_final_all_r${suffix} df_final_r.comp
+    zerofg_df_final_all_r${suffix}_spv ${_format} -DZFG_PICTURES=1)
   zerofg_compile_shader_in(df df_common.glsl df_clean_t${suffix} df_clean_t.comp
     zerofg_df_clean_t${suffix}_spv ${_format})
+  zerofg_compile_shader_in(df df_common.glsl df_clean_r${suffix} df_clean_r.comp
+    zerofg_df_clean_r${suffix}_spv ${_format})
   set(_zerofg_shader_headers ${_zerofg_shader_headers} PARENT_SCOPE)
 endfunction()
 zerofg_compile_outputs("")
 zerofg_compile_shader_in(df df_common.glsl df_patch_q8 df_patch_q.comp zerofg_df_patch_q8_spv -DZFG_DF_LANES=8 ${_zerofg_prop})
+# The motion repair, part of every Interpolator: its own search and densification (the _r forms), its fine look, the two passes of the repair, and its own final pass, tile list and clean-up
+# (df_final_r.comp and df_clean_r.comp, above).
+# The forms without it are the internal DenseFlowSource's.
+zerofg_compile_shader_in(df df_common.glsl df_patch_r df_patch_r.comp zerofg_df_patch_r_spv)
+zerofg_compile_shader_in(df df_common.glsl df_dense_r df_dense_r.comp zerofg_df_dense_r_spv)
+zerofg_compile_shader_in(df df_common.glsl df_cam_r df_cam.comp zerofg_df_cam_r_spv -DZFG_DF_REPAIR=1)
+zerofg_compile_shader_in(df df_common.glsl df_fine df_fine.comp zerofg_df_fine_spv)
+# The same programs without subgroup operations (_nw), for Backend::kCompat and for a device that lacks them; df_final_r_nw, above, is the final pass's.
+zerofg_compile_shader_in(df df_common.glsl df_patch_r_nw df_patch_r.comp zerofg_df_patch_r_nw_spv -DZFG_NO_WAVES=1)
+zerofg_compile_shader_in(df df_common.glsl df_fine_nw df_fine.comp zerofg_df_fine_nw_spv -DZFG_NO_WAVES=1)
+zerofg_compile_shader_in(df df_common.glsl df_fill df_fill.comp zerofg_df_fill_spv)
+zerofg_compile_shader_in(df df_common.glsl df_vote df_vote.comp zerofg_df_vote_spv)
+zerofg_compile_shader_in(df df_common.glsl df_ends df_ends.comp zerofg_df_ends_spv)
+zerofg_compile_shader_in(df df_common.glsl df_clist_r df_clist_r.comp zerofg_df_clist_r_spv)
 # The HUD layer (src/hud/hud_layer.cc), for hosts that give HUD planes: three self-contained passes around the engine.
 foreach(_hud occupancy prep compose)
   zerofg_compile_shader_in(hud hud_common.glsl hud_${_hud} hud_${_hud}.comp zerofg_hud_${_hud}_spv)
 endforeach()
-
 # Maintain both shipped formats, but only build the selected ones for the library.
 option(ZEROFG_DF_DIRECT_RGBA8 "ReallyZero: write storage-capable RGBA8 outputs directly (changes rounding)" OFF)
 set(_zerofg_library_headers ${_zerofg_shader_headers})

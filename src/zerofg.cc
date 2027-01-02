@@ -29,9 +29,10 @@ std::unique_ptr<Interpolator> Interpolator::Create(
     return fail(Status::kInvalidArgument);
   }
 
-  // Auto takes the generic fast paths the device really has enabled (Modern:
-  // half colour, subgroup propagation, hardware cubic); Compat runs the golden
-  // forms. QCOM is the Modern backend (no QCOM-specific form measured to pay).
+  // Auto takes the fast paths the device really has enabled (Modern: subgroup
+  // operations); Compat runs the forms that need none, slower, and with the
+  // motion repair to the same picture. QCOM is the Modern backend (no
+  // QCOM-specific form measured to pay).
   Backend resolved_backend = create_info.backend;
   if (resolved_backend == Backend::kAuto) {
     resolved_backend = Backend::kModern;
@@ -113,19 +114,40 @@ Status Interpolator::Interpolate(VkCommandBuffer command_buffer,
     return Status::kInvalidArgument;
   }
   AlgorithmContext* const context = contexts_[contexts_.size() == 1 ? 0 : frame_context_index].get();
-  // The same pair as the last record (MFG: another phase of it): both sequences known and equal to that record's, the same geometry,
-  // and one context for every index (it holds the pair's work). The engine then records only what depends on the phase.
-  // x2 never repeats: two middles of one pair are a host recording the pair again (after a recording it did not submit, say), and that
-  // record must be whole, as it always was. Only another phase, or a middle after another phase, is a repeat.
-  const bool other_phase = std::abs(phase - 0.5f) > 0.0001f || std::abs(pair_phase_ - 0.5f) > 0.0001f;
-  const bool repeat = contexts_.size() == 1 && pair_valid_ && !pair_hud_ && other_phase && previous.sequence != 0 && current.sequence != 0 &&
-                      previous.sequence == pair_previous_ && current.sequence == pair_current_ && SameGeometry(previous, pair_geometry_[0]) &&
-                      SameGeometry(current, pair_geometry_[1]);
+  const bool repeat = Repeats(previous, current, phase);
   context->SetPairRepeat(repeat);
   const Status status = context->Interpolate(command_buffer, previous, current, phase, output);
   context->SetPairRepeat(false);
   NotePair(status == Status::kSuccess, false, previous, current, phase);
   return status;
+}
+
+Status Interpolator::Interpolate(VkCommandBuffer command_buffer, uint32_t frame_context_index, const Image& previous, const Image& current,
+                                 const float* phases, const Image* outputs, uint32_t count) {
+  if (frame_context_index >= frame_context_count_ || !phases || !outputs || count == 0) return Status::kInvalidArgument;
+  if (count == 1) return Interpolate(command_buffer, frame_context_index, previous, current, phases[0], outputs[0]);
+  for (uint32_t k = 1; k < count; ++k)
+    if (!(phases[k] > phases[k - 1])) return Status::kInvalidArgument;
+  AlgorithmContext* const context = contexts_[contexts_.size() == 1 ? 0 : frame_context_index].get();
+  const bool repeat = Repeats(previous, current, phases[0]);
+  context->SetPairRepeat(repeat);
+  const Status status = context->InterpolateAll(command_buffer, previous, current, phases, outputs, count);
+  context->SetPairRepeat(false);
+  NotePair(status == Status::kSuccess, false, previous, current, phases[count - 1]);
+  return status;
+}
+
+uint32_t Interpolator::PicturesTogether() const { return contexts_.size() == 1 ? contexts_[0]->PicturesTogether() : 1u; }
+
+// The same pair as the last record (MFG: another phase of it): both sequences known and equal to that record's, the same geometry,
+// and one context for every index (it holds the pair's work). The engine then records only what depends on the phase.
+// x2 never repeats: two middles of one pair are a host recording the pair again (after a recording it did not submit, say), and that
+// record must be whole, as it always was. Only another phase, or a middle after another phase, is a repeat.
+bool Interpolator::Repeats(const Image& previous, const Image& current, float phase) const {
+  const bool other_phase = std::abs(phase - 0.5f) > 0.0001f || std::abs(pair_phase_ - 0.5f) > 0.0001f;
+  return contexts_.size() == 1 && pair_valid_ && !pair_hud_ && other_phase && previous.sequence != 0 && current.sequence != 0 &&
+         previous.sequence == pair_previous_ && current.sequence == pair_current_ && SameGeometry(previous, pair_geometry_[0]) &&
+         SameGeometry(current, pair_geometry_[1]);
 }
 
 void Interpolator::NotePair(bool valid, bool hud, const Image& previous, const Image& current, float phase) {
