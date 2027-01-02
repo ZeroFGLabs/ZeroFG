@@ -65,6 +65,12 @@ struct VulkanContext {
   PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
 
   const VkAllocationCallbacks* allocator = nullptr;
+
+  // Optional. Called immediately before each compute pipeline creation.
+  // Return VK_NULL_HANDLE or a cache owned by this device. The host keeps
+  // it alive and externally synchronized throughout creation, and keeps
+  // this callback valid for the context lifetime.
+  VkPipelineCache (*pipeline_cache)(VkDevice device) = nullptr;
 };
 
 struct Image {
